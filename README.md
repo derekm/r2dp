@@ -46,7 +46,7 @@ or in-window packets may be dropped as replays.  The stats dump
 | `bench/e2e_bench.sh` | end-to-end Gbps/Mpps through two `r2dp-fwd` over memif (`W`, `NTUN` up to 1000, `NATT`, `SIZES`) |
 | `bench/p4_bench.sh` | side-by-side P4 vs DPDK ESP throughput on root net_tap (the shared I/O path; both engines) |
 | `tools/mockfwd.c` | `r2dp-mockfwd`: protocol-faithful forwarder with no dataplane |
-| `patches/racoon2-r2dp-backend.patch` | applies to racoon2 `93e3511` (pre-r2dp base): the r2dp backend, generated from derekm/racoon2 `feat/r2dp-km-backend` @ `711fd02f` (`git diff --abbrev=7 93e3511 711fd02f`, pinned in `patches/RACOON2_BASE`; includes the tcp_encap refusal and the backported pre-auth/notify security fixes) |
+| `patches/racoon2-r2dp-backend.patch` | applies to racoon2 `93e3511` (pre-r2dp base): the r2dp backend, generated from derekm/racoon2 `feat/r2dp-km-backend` @ `2319ae67` (`git diff --abbrev=7 93e3511 2319ae67`, pinned in `patches/RACOON2_BASE`; includes the tcp_encap refusal, the backported pre-auth/notify security fixes, and MOBIKE migrate via `R2DP_MIGRATE`) |
 | `tests/` | protocol/client: `test_proto`, `test_mock`, `shim_contract` (spin `r2dp-mockfwd`); control server: `ctl_unit`, `ctl_poll`, `smoke_fwd`; data plane (DPDK, crypto_openssl vdev): `gcm_kat`, `dp_sa`, `dp_path` (encrypt→decrypt round trip + policy dispositions), `dp_mt` (concurrent workers on shared SAs), `nh_tab` (next-hop table: growth from 8 to 10000 peers under concurrent lookups, allocation failure during growth); interop: `tests/e2e/fwd_e2e.sh`; pure logic: `sel_test`, `nh_test` |
 | `build.sh` | deps / check / build / test / sanitize / e2e / milestones |
 

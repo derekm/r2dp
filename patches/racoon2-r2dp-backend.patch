@@ -1851,10 +1851,10 @@ index bef0fe8..087fd1f 100644
  
 diff --git a/lib/if_r2dp.c b/lib/if_r2dp.c
 new file mode 100644
-index 0000000..5141ebd
+index 0000000..219ddcb
 --- /dev/null
 +++ b/lib/if_r2dp.c
-@@ -0,0 +1,940 @@
+@@ -0,0 +1,1005 @@
 +/*
 + * lib/if_r2dp.c -- racoon2 SAD/SPD backend that speaks the r2dp control
 + * protocol to an external forwarder (e.g. the DPDK dataplane).
@@ -2532,11 +2532,76 @@ index 0000000..5141ebd
 +/* No-ops / unsupported, mirroring the loopback backend where applicable. */
 +int rcpfk_send_register(struct rcpfk_msg *rc)  { (void)rc; return 0; }	/* HELLO replaces it */
 +int rcpfk_send_acquire(struct rcpfk_msg *rc)   { (void)rc; return 0; }	/* M4 */
++/*
++ * MOBIKE / NAT mapping move (RFC 4555, RFC 7296 2.23): R2DP_MIGRATE moves
++ * the SAs and tunnel policies with endpoints (sa_src, sa_dst) to (sa2_src,
++ * sa2_dst) in place -- same SPI, keys, sequence numbers and replay window --
++ * the way XFRM_MSG_MIGRATE does.  Synchronous, like the XFRM backend: the
++ * caller commits the IKE SA's new endpoints only if the forwarder really
++ * moved the data plane.  A forwarder that cannot (no R2DP_FEAT_MIGRATE in
++ * its HELLO_ACK: e.g. the P4 or kernel plane) is refused here with
++ * EOPNOTSUPP rather than half-moved.
++ */
 +int
 +rcpfk_send_migrate(struct rcpfk_msg *rc)
 +{
-+	km_seterror(rc, EOPNOTSUPP, "migrate not supported by r2dp");
++#ifdef R2DP_FEAT_MIGRATE
++	static uint32_t mg_seq;
++	struct r2dp_migrate mg;
++	int p, m;
++
++	if (!have_caps || !(caps.features & R2DP_FEAT_MIGRATE)) {
++		km_seterror(rc, EOPNOTSUPP,
++		    "forwarder does not support migrate (no R2DP_FEAT_MIGRATE)");
++		return -1;
++	}
++	if (!rc->sa_src || !rc->sa_dst || !rc->sa2_src || !rc->sa2_dst) {
++		km_seterror(rc, EINVAL, "migrate needs old and new endpoints");
++		return -1;
++	}
++	if ((p = proto_to_wire(rc->satype)) < 0 || p == R2DP_PROTO_IPCOMP) {
++		km_seterror(rc, EINVAL, "invalid satype=%d", rc->satype);
++		return -1;
++	}
++	if ((m = mode_to_wire(rc->samode)) < 0) {
++		km_seterror(rc, EINVAL, "invalid samode=%d", rc->samode);
++		return -1;
++	}
++	if (rc->natt_type && rc->natt_type != UDP_ENCAP_ESPINUDP) {
++		km_seterror(rc, EOPNOTSUPP, "unknown NAT-T encapsulation %d",
++		    rc->natt_type);
++		return -1;
++	}
++	memset(&mg, 0, sizeof(mg));
++	if (pack_addr(rc, &mg.old_src, rc->sa_src) ||
++	    pack_addr(rc, &mg.old_dst, rc->sa_dst) ||
++	    pack_addr(rc, &mg.new_src, rc->sa2_src) ||
++	    pack_addr(rc, &mg.new_dst, rc->sa2_dst))
++		return -1;
++	/* racoon2's reqid is 0 (a wildcard, as for XFRM); the SAs and SPs
++	 * carry the per-tunnel reqid derived at install, which the
++	 * forwarder matches by endpoints instead */
++	mg.reqid = rc->reqid;
++	{
++		int d = dir_to_wire(rc->dir);
++		mg.dir = d < 0 ? 0 : (uint8_t)d;	/* policies of any dir */
++	}
++	mg.proto = (uint8_t)p;
++	mg.mode = (uint8_t)m;
++	if (rc->natt_type) {
++		mg.natt_type = R2DP_NATT_ESPINUDP;
++		mg.natt_sport = rc->natt_sport;
++		mg.natt_dport = rc->natt_dport;
++	}
++	rc->seq = 0x4d470000u | (++mg_seq & 0xffffu);	/* "MG" */
++	if (km_send(rc, R2DP_MIGRATE, R2DP_HF_NOKEYS, &mg, sizeof(mg), NULL, 0))
++		return -1;
++	rc->flags |= PFK_FLAG_WAITREPLY;
++	return rcpfk_handler(rc) == 0 ? 0 : -1;
++#else
++	km_seterror(rc, EOPNOTSUPP, "migrate not supported by this libr2dp");
 +	return -1;
++#endif
 +}
 +
 +/* -------------------------------------------------------------- receive */
@@ -2797,10 +2862,10 @@ index 0000000..5141ebd
 +}
 diff --git a/lib/r2dptest.c b/lib/r2dptest.c
 new file mode 100644
-index 0000000..cd9cf2b
+index 0000000..e06f1d4
 --- /dev/null
 +++ b/lib/r2dptest.c
-@@ -0,0 +1,230 @@
+@@ -0,0 +1,309 @@
 +/*
 + * r2dptest: hermetic test of the r2dp KM backend (#includes if_r2dp.c)
 + * against a fake forwarder on a private SOCK_SEQPACKET socket.
@@ -2830,6 +2895,11 @@ index 0000000..cd9cf2b
 +static struct r2dp_sa last;
 +static unsigned last_type, nconns;
 +static sem_t got;
++static uint32_t fwd_features;		/* HELLO_ACK features */
++#ifdef R2DP_FEAT_MIGRATE
++static struct r2dp_migrate last_mg;
++static int fwd_mg_status;
++#endif
 +
 +static void *
 +fwd_thread(void *arg)
@@ -2856,10 +2926,24 @@ index 0000000..cd9cf2b
 +				a.max_msg = R2DP_MAX_MSG;
 +				a.enc_caps[0] = a.enc_caps[1] = ~0u;
 +				a.integ_caps[0] = ~0u;
++				a.features = __atomic_load_n(&fwd_features,
++				    __ATOMIC_ACQUIRE);
 +				r2dp_send(c, R2DP_HELLO_ACK, m->h.seq, 0, 0,
 +				    &a, sizeof(a), NULL, 0);
 +				continue;
 +			}
++#ifdef R2DP_FEAT_MIGRATE
++			if (m->h.type == R2DP_MIGRATE) {
++				memcpy(&last_mg, m->body, sizeof(last_mg));
++				last_type = m->h.type;
++				last_mg.moved = 2;
++				r2dp_send(c, R2DP_MIGRATE, m->h.seq,
++				    fwd_mg_status, R2DP_HF_NOKEYS, &last_mg,
++				    sizeof(last_mg), NULL, 0);
++				sem_post(&got);
++				continue;
++			}
++#endif
 +			memcpy(&last, m->body, sizeof(last));
 +			last_type = m->h.type;
 +			r2dp_send(c, m->h.type, m->h.seq, 0, 0, &last,
@@ -2992,6 +3076,20 @@ index 0000000..cd9cf2b
 +	send_reqid(rcpfk_send_delete, so, &B, &A, 0, RCT_SATYPE_ESP, &dir);
 +	CHECK(dir == 0, "SA_DEL leaves dir unset (lookup)");
 +
++#ifdef R2DP_FEAT_MIGRATE
++	/* MIGRATE refused without the forwarder's R2DP_FEAT_MIGRATE */
++	{
++		struct rcpfk_msg rc;
++		fill(&rc, so, &A, &B, 0, RCT_SATYPE_ESP);
++		rc.sa2_src = (struct sockaddr *)&C;
++		rc.sa2_dst = (struct sockaddr *)&B;
++		CHECK(rcpfk_send_migrate(&rc) == -1 && rc.eno == EOPNOTSUPP,
++		    "migrate without R2DP_FEAT_MIGRATE -> EOPNOTSUPP");
++	}
++	/* the reconnect below picks up a forwarder that advertises it */
++	__atomic_store_n(&fwd_features, R2DP_FEAT_MIGRATE, __ATOMIC_RELEASE);
++#endif
++
 +	/* reconnect, same epoch: transparent, same fd number */
 +	drop_conn();
 +	{
@@ -3002,6 +3100,52 @@ index 0000000..cd9cf2b
 +		CHECK(rc.so == so && __atomic_load_n(&nconns, __ATOMIC_ACQUIRE) == 2,
 +		    "reconnected on the same fd number");
 +	}
++
++#ifdef R2DP_FEAT_MIGRATE
++	/* MOBIKE move: synchronous, fields as iked set them */
++	{
++		struct rcpfk_msg rc;
++		struct sockaddr_in n = C;
++
++		/* the fake answers SA requests with a key-less body the shim
++		 * rejects; nothing above reads those replies, so drop them
++		 * before a request that does wait for its own */
++		{
++			struct pollfd pf = { .fd = so, .events = POLLIN };
++			char junk[R2DP_MAX_MSG];
++			while (poll(&pf, 1, 0) == 1 && read(so, junk, sizeof(junk)) > 0)
++				;
++		}
++		fill(&rc, so, &A, &B, 0, RCT_SATYPE_ESP);
++		n.sin_port = htons(4500);
++		rc.sa2_src = (struct sockaddr *)&n;
++		rc.sa2_dst = (struct sockaddr *)&B;
++		rc.dir = RCT_DIR_OUTBOUND;
++		rc.natt_type = UDP_ENCAP_ESPINUDP;
++		rc.natt_sport = htons(4500);
++		rc.natt_dport = htons(4501);
++		CHECK(rcpfk_send_migrate(&rc) == 0 && wait_got() &&
++		    last_type == R2DP_MIGRATE, "migrate: R2DP_MIGRATE sent, reply awaited");
++		CHECK(last_mg.proto == R2DP_PROTO_ESP && last_mg.mode == R2DP_MODE_TUNNEL &&
++		    last_mg.dir == R2DP_DIR_OUT && last_mg.natt_type == R2DP_NATT_ESPINUDP &&
++		    last_mg.natt_sport == htons(4500) && last_mg.natt_dport == htons(4501) &&
++		    !memcmp(last_mg.old_src.addr, &A.sin_addr, 4) &&
++		    !memcmp(last_mg.old_dst.addr, &B.sin_addr, 4) &&
++		    !memcmp(last_mg.new_src.addr, &C.sin_addr, 4) &&
++		    !memcmp(last_mg.new_dst.addr, &B.sin_addr, 4),
++		    "migrate: old/new endpoints, dir and NAT-T ports on the wire");
++		fwd_mg_status = ENOMEM;
++		fill(&rc, so, &A, &B, 0, RCT_SATYPE_ESP);
++		rc.sa2_src = (struct sockaddr *)&C;
++		rc.sa2_dst = (struct sockaddr *)&B;
++		CHECK(rcpfk_send_migrate(&rc) == -1 && rc.eno == ENOMEM && wait_got(),
++		    "migrate: forwarder refusal reaches the caller (nothing committed)");
++		fwd_mg_status = 0;
++		rc.sa2_dst = NULL;
++		CHECK(rcpfk_send_migrate(&rc) == -1 && rc.eno == EINVAL,
++		    "migrate: missing new endpoint -> EINVAL");
++	}
++#endif
 +
 +	/* reconnect, changed epoch: the daemon exits for resync */
 +	{

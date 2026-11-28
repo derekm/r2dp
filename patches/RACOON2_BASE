@@ -2,5 +2,5 @@
 # in derekm/racoon2 (with the README credit line reading "the upstream
 # prototype").  build-racoon2.sh checks BASE out before applying it.
 BASE=93e3511
-HEAD=711fd02f
+HEAD=2319ae67
 BRANCH=feat/r2dp-km-backend
