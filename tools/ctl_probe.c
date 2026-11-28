@@ -32,8 +32,7 @@ rt(int fd, uint16_t type, const void *body, size_t blen,
 int
 main(int argc, char **argv)
 {
-	const char *sock = argc > 1 ? argv[1]
-    : (getenv("R2DP_SOCK") ? getenv("R2DP_SOCK") : R2DP_DEFAULT_SOCK);
+	const char *sock = r2dp_sock_path(argc > 1 ? argv[1] : NULL);
 	struct r2dp_hello_ack ack;
 	struct r2dp_msg reply;
 	struct r2dp_sa sa;

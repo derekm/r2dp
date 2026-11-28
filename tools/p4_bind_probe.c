@@ -158,8 +158,7 @@ done:
 int
 main(int argc, char **argv)
 {
-	const char *sock = argc > 1 ? argv[1]
-	    : (getenv("R2DP_SOCK") ? getenv("R2DP_SOCK") : R2DP_DEFAULT_SOCK);
+	const char *sock = r2dp_sock_path(argc > 1 ? argv[1] : NULL);
 	const char *log = argc > 2 ? argv[2] : NULL;
 	struct r2dp_hello_ack ack;
 	unsigned pos = 0;

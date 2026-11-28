@@ -16,6 +16,7 @@
 #define R2DP_PROTO_H
 
 #include <stdint.h>
+#include <stdlib.h>
 
 #define R2DP_MAGIC        0x50443252u        /* "R2DP" little-endian */
 #define R2DP_VERSION      2                  /* v2: r2dp_sa.dir (was pad0) */
@@ -24,6 +25,20 @@
 #define R2DP_MAX_REPLAY_WIN 1024             /* r2dp_sa.replay_win cap */
 #define R2DP_DEFAULT_SOCK "/run/r2dp/r2dp.sock"
 #define R2DP_ENV_SOCK     "R2DP_SOCK"
+
+/* The one rule for the control socket path, shared by the forwarder and
+ * every client: an explicit non-empty path, else a non-empty $R2DP_SOCK,
+ * else R2DP_DEFAULT_SOCK.  Empty means unset everywhere (CONFIG CF3). */
+static inline const char *
+r2dp_sock_path(const char *path)
+{
+	const char *e;
+
+	if (path && *path)
+		return path;
+	e = getenv(R2DP_ENV_SOCK);
+	return e && *e ? e : R2DP_DEFAULT_SOCK;
+}
 
 enum r2dp_msg_type {
 	R2DP_HELLO = 1,    /* c->f  struct r2dp_hello       */

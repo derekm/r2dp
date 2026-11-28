@@ -50,6 +50,13 @@ rc 2 $C sa-add dir=out spi=0x4001 src=192.0.2.1 dst=192.0.2.2 enc=aes-cbc integ=
       key=000102030405060708090a0b0c0d0e0f authkey=000102030405060708090a0b0c0d0e0f00010203040506070809g0b0c0d0e0f
 rc 1 $C sa-del spi=0x4001 dst=192.0.2.2    # none of them was installed
 ok $C sa-add dir=out spi=0x4002 src=192.0.2.1 dst=192.0.2.2 enc=aes-gcm-16 key=00AABBccDDeeFF0102030405060708090a0b0c0d
+# CONFIG CF3: an empty R2DP_SOCK means unset, as it does for the forwarder.
+R2DP_SOCK=$S "$CTL" hello >"$T/out" 2>&1 && echo "ok   R2DP_SOCK selects the socket" ||
+	{ echo "FAIL R2DP_SOCK=\$S hello"; cat "$T/out"; fails=$((fails+1)); }
+R2DP_SOCK= "$CTL" hello >"$T/out" 2>&1
+grep -q "/run/r2dp/r2dp.sock" "$T/out" && echo "ok   empty R2DP_SOCK falls back to the default path" ||
+	{ echo "FAIL empty R2DP_SOCK"; cat "$T/out"; fails=$((fails+1)); }
+
 # KEYS KY2/KY3: once sa-add has sent its request the key text is gone
 # from its command line while it waits for the completion.
 S2=$T/slow.sock

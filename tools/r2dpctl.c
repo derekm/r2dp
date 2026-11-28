@@ -447,10 +447,7 @@ main(int argc, char **argv)
 		return 2;
 	}
 
-	if (!g_sock)
-		g_sock = getenv("R2DP_SOCK");
-	if (!g_sock)
-		g_sock = R2DP_DEFAULT_SOCK;
+	g_sock = r2dp_sock_path(g_sock);
 
 	int fd = r2dp_connect(g_sock);
 	if (fd < 0) {

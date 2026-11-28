@@ -24,19 +24,7 @@
 
 #include "r2dp/client.h"
 
-/* Default socket path and environment override. */
-#define R2DP_SOCK_ENV "R2DP_SOCK"
-
-static const char *
-sock_path(const char *path)
-{
-	const char *e;
-
-	if (path != NULL)
-		return path;
-	e = getenv(R2DP_SOCK_ENV);
-	return e ? e : R2DP_DEFAULT_SOCK;
-}
+#define sock_path r2dp_sock_path   /* proto.h: one rule for all (CF3) */
 
 /* ------------------------------------------------------------------ */
 int
