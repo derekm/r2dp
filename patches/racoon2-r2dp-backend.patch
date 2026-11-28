@@ -55,6 +55,20 @@ index 1170e61..6887c23 100644
  
    ESP AES-GCM (RFC 4106 ICV16), XFRM backend:
  
+diff --git a/iked/Makefile.am b/iked/Makefile.am
+index fa05ddc..1ce34c9 100644
+--- a/iked/Makefile.am
++++ b/iked/Makefile.am
+@@ -310,3 +310,9 @@ $(racoon_install_sbin): install-libracoon-first
+ install-libracoon-first:
+ 	cd $(top_builddir)/../lib && $(MAKE) $(AM_MAKEFLAGS) install-libLTLIBRARIES
+ .PHONY: install-libracoon-first
++
++# Pre-authentication payload boundary regressions, using the real walker.
++TESTS += qcdtest
++check_PROGRAMS += qcdtest
++qcdtest_SOURCES = qcdtest.c
++qcdtest_LDADD = $(addtest_ikedsrc) $(LDADD)
 diff --git a/iked/config.h.in b/iked/config.h.in
 index 1b746af..ceb683a 100644
 --- a/iked/config.h.in
@@ -97,6 +111,78 @@ index d783361..d71c620 100644
 +
  AC_CONFIG_FILES([Makefile iked.8])
  AC_OUTPUT
+diff --git a/iked/fragtest.c b/iked/fragtest.c
+index 6f52f7e..f238ad5 100644
+--- a/iked/fragtest.c
++++ b/iked/fragtest.c
+@@ -1132,6 +1132,59 @@ test_trailing_bytes_gcm(void)
+ 	sa_teardown(&sa);
+ }
+ 
++/* Inject a successful crypto-provider return with no pad-length octet.
++ * This is distinct from a NULL (decryption failed) return. The production
++ * receivers must reject it before indexing plaintext[l - 1]. */
++static int empty_decrypt_calls;
++static rc_vchar_t *
++empty_decrypt(rc_vchar_t *in, rc_vchar_t *key, rc_vchar_t *iv)
++{
++    rc_vchar_t *out = rc_vmalloc(1);
++    (void)in; (void)key; (void)iv;
++    empty_decrypt_calls++;
++    if (out) out->l = 0;
++    return out;
++}
++
++static void
++test_empty_plaintext(void)
++{
++    struct ikev2_sa sa;
++    struct encryptor_method method = encr_aes128;
++    rc_vchar_t *wire, *out;
++    uint8_t inner[8];
++    struct ikev2_header *h;
++    struct ikev2_payload_header *p;
++    size_t delta = sizeof(struct ikev2payl_encrypted_fragment) - sizeof(*p);
++    method.decrypt = empty_decrypt;
++    sa_setup(&sa, MODE_CBC);
++    inner_payload(inner, sizeof(inner), IKEV2_PAYLOAD_NOTIFY);
++    wire = build_frag(&sa, MODE_CBC, 0x5566, IKEV2_PAYLOAD_NOTIFY,
++        1, 1, inner, sizeof(inner), 0, 0);
++    encryptor_destroy(sa.encryptor);
++    sa.encryptor = encryptor_new(&method);
++    empty_decrypt_calls = 0;
++    out = ikev2_frag_recv(&sa, wire, NULL, NULL);
++    CHECK(out == NULL && empty_decrypt_calls == 1 && chain_count(&sa) == 0,
++        "SKF rejects empty decrypted plaintext before pad-length read");
++    if (out) rc_vfree(out);
++    /* Reframe the same ciphertext as an SK payload; ikev2_decrypt() is
++     * called after the separate integrity check in the receive path. */
++    h = (struct ikev2_header *)wire->v;
++    p = (struct ikev2_payload_header *)(h + 1);
++    memmove((uint8_t *)(p + 1), (uint8_t *)p + sizeof(*p) + delta,
++        wire->l - sizeof(*h) - sizeof(*p) - delta);
++    wire->l -= delta;
++    h->next_payload = IKEV2_PAYLOAD_ENCRYPTED;
++    put_uint32(&h->length, wire->l);
++    put_uint16(&p->payload_length, wire->l - sizeof(*h));
++    empty_decrypt_calls = 0;
++    CHECK(ikev2_decrypt_local(&sa, wire) != 0 && empty_decrypt_calls == 1,
++        "SK rejects empty decrypted plaintext before pad-length read");
++    rc_vfree(wire);
++    sa_teardown(&sa);
++}
++
+ int
+ main(void)
+ {
+@@ -1163,6 +1216,7 @@ main(void)
+ 	test_forged_no_eviction_gcm();
+ 	test_not_negotiated();
+ 	test_trailing_bytes_gcm();
++	test_empty_plaintext();
+ 
+ 	printf("1..%d\n", checks);
+ 	if (failures) {
 diff --git a/iked/ike_conf.c b/iked/ike_conf.c
 index d4d30dc..73e333c 100644
 --- a/iked/ike_conf.c
@@ -119,8 +205,834 @@ index d4d30dc..73e333c 100644
  	if (is_default_clause) {
  		if (!kmp)
  			goto done;
+diff --git a/iked/ikev1/handler.c b/iked/ikev1/handler.c
+index 80939fe..a8cd927 100644
+--- a/iked/ikev1/handler.c
++++ b/iked/ikev1/handler.c
+@@ -312,6 +312,9 @@ delph1(struct ph1handle *iph1)
+ 
+ 	VPTRINIT(iph1->authstr);
+ 
++	/* before sched_scrub_param: that kills the frag timer without
++	 * telling the half-open counter. */
++	isakmp_frag_halfopen_disarm(iph1);
+ 	sched_scrub_param(iph1);
+ 	iph1->sce = NULL;
+ 	iph1->scr = NULL;
+@@ -354,6 +357,16 @@ delph1(struct ph1handle *iph1)
+ 	VPTRINIT(iph1->sa);
+ 	VPTRINIT(iph1->sa_ret);
+ 
++	/* Owned deepcopies (getrmconf / rcf_get_remotebyindex for rmconf,
++	 * ikev1_conf_to_isakmpsa for proposal): delph1 has never freed either,
++	 * so every IKEv1 SA teardown leaked them.  The fragment temp frees its
++	 * rmconf and zeroes the pointer first and never builds a proposal; the
++	 * NULL guards below keep this safe there. */
++	if (iph1->proposal)
++		delisakmpsa(iph1->proposal);
++	if (iph1->rmconf)
++		rcf_free_remote(iph1->rmconf);
++
+ 	isakmp_frag_purge(iph1);
+ #ifdef HAVE_GSSAPI
+ 	VPTRINIT(iph1->gi_i);
+@@ -1319,11 +1332,17 @@ revalidate_ph1tree_rmconf(void)
+ 
+ 		newrmconf=getrmconf(p->remote);
+ 		if(newrmconf == NULL){
++			/* old rmconf was an owned deepcopy; free before discarding */
++			rcf_free_remote(p->rmconf);
+ 			p->rmconf = NULL;
+ 			remove_ph1(p);
+ 		}else{
+-			/* Do not free old rmconf, it is just a pointer to an entry in rmtree
+-			 */
++			/* getrmconf() returns an owned deepcopy, so the old rmconf
++			 * must be freed before it is replaced (the stale comment
++			 * claiming it "is just a pointer to an entry in rmtree" is
++			 * false). */
++			if (p->rmconf && p->rmconf != newrmconf)
++				rcf_free_remote(p->rmconf);
+ 			p->rmconf=newrmconf;
+ 			if(p->approval != NULL){
+ 				struct isakmpsa *tmpsa;
+diff --git a/iked/ikev1/handler.h b/iked/ikev1/handler.h
+index 086395e..ec2c9e4 100644
+--- a/iked/ikev1/handler.h
++++ b/iked/ikev1/handler.h
+@@ -131,6 +131,11 @@ struct ph1handle {
+ 	int frag;			/* IKE phase 1 fragmentation */
+ 	uint32_t frag_msgid;		/* IKE phase 1 fragment message ID */
+ 	struct isakmp_frag_item *frag_chain;	/* Received fragments */
++	/* half-open fragment context: timer is frag_sce, not sce, so a
++	 * later lifetime timer cannot orphan it. Cleared on reassembly
++	 * and on any delph1, so the cap cannot leak. */
++	struct sched *frag_sce;
++	int frag_halfopen;
+ 
+ 	int dpd_support;	/* Does remote supports DPD ? */
+ 	time_t dpd_lastack;	/* Last ack received */
+diff --git a/iked/ikev1/ikev1.c b/iked/ikev1/ikev1.c
+index 812bcc0..9c94c5b 100644
+--- a/iked/ikev1/ikev1.c
++++ b/iked/ikev1/ikev1.c
+@@ -965,6 +965,7 @@ isakmp_ph1begin_r(rc_vchar_t *msg, struct sockaddr *remote,
+ 		plog(PLOG_PROTOERR, PLOGLOC, 0,
+ 		     "received IKEv1 request but no IKEv1 configuration for peer %s\n",
+ 		     rc_vmem2str(rmconf->rm_index));
++		rcf_free_remote(rmconf);
+ 		return -1;
+ 	}
+ 
+@@ -972,13 +973,16 @@ isakmp_ph1begin_r(rc_vchar_t *msg, struct sockaddr *remote,
+ 	if (etype != ikev1_conf_exmode_to_isakmp(rmconf)) {
+ 		plog(PLOG_PROTOERR, PLOGLOC, 0,
+ 		     "not acceptable %s mode\n", s_isakmp_etype(etype));
++		rcf_free_remote(rmconf);
+ 		return -1;
+ 	}
+ 
+ 	/* get new entry to isakmp status table. */
+ 	iph1 = newph1();
+-	if (iph1 == NULL)
++	if (iph1 == NULL) {
++		rcf_free_remote(rmconf);
+ 		return -1;
++	}
+ 
+ 	memcpy(&iph1->index.i_ck, &isakmp->i_ck, sizeof(iph1->index.i_ck));
+ 	iph1->status = PHASE1ST_START;
+diff --git a/iked/ikev1/isakmp_inf.c b/iked/ikev1/isakmp_inf.c
+index b75cbd8..a895526 100644
+--- a/iked/ikev1/isakmp_inf.c
++++ b/iked/ikev1/isakmp_inf.c
+@@ -450,8 +450,10 @@ isakmp_info_send_nx(struct isakmp *isakmp, struct sockaddr *remote, struct socka
+ 
+ 	/* add new entry to isakmp status table. */
+ 	iph1 = newph1();
+-	if (iph1 == NULL)
++	if (iph1 == NULL) {
++		rcf_free_remote(rmconf);
+ 		return -1;
++	}
+ 
+ 	memcpy(&iph1->index.i_ck, &isakmp->i_ck, sizeof(isakmp_cookie_t));
+ 	isakmp_newcookie((char *)&iph1->index.r_ck, remote, local);
+diff --git a/iked/ikev1/oakley.c b/iked/ikev1/oakley.c
+index 8820f00..f82573d 100644
+--- a/iked/ikev1/oakley.c
++++ b/iked/ikev1/oakley.c
+@@ -3047,6 +3047,12 @@ oakley_do_decrypt(struct ph1handle *iph1, rc_vchar_t *msg,
+ 			"decryption %d failed.\n", iph1->approval->enctype);
+ 		goto end;
+ 	}
++	if (new->l == 0 || new->v == NULL) {
++		plog(PLOG_PROTOERR, PLOGLOC, NULL,
++			"decrypted payload is empty\n");
++		error = -1;
++		goto end;
++	}
+ 	plog(PLOG_DEBUG, PLOGLOC, NULL, "with key:\n");
+ 	plogdump(PLOG_DEBUG, PLOGLOC, 0, iph1->key->v, iph1->key->l);
+ 
+diff --git a/iked/ikev2.h b/iked/ikev2.h
+index 91e864a..41ec57d 100644
+--- a/iked/ikev2.h
++++ b/iked/ikev2.h
+@@ -508,6 +508,13 @@ struct ikev2payl_notify {
+ 
+ #define	get_notify_type(n_)	(get_uint16(&(n_)->nh.notify_message_type))
+ #define	get_notify_data(n_)	((uint8_t *)((n_) + 1) + (n_)->nh.spi_size)
++/* Notification Data length: payload length minus the notify header AND
++ * the SPI (get_notify_data() skips it); -1 if the SPI does not fit */
++#define	get_notify_data_len(n_)						\
++	((int)get_payload_length(&(n_)->header) <			\
++	 (int)(sizeof(struct ikev2payl_notify) + (n_)->nh.spi_size) ? -1 :	\
++	 (int)get_payload_length(&(n_)->header) -			\
++	 (int)(sizeof(struct ikev2payl_notify) + (n_)->nh.spi_size))
+ 
+ #define	IKEV2_NOTIFY_PROTO_NONE		0
+ #define	IKEV2_NOTIFY_PROTO_IKE		1
+diff --git a/iked/ikev2_decrypt.c b/iked/ikev2_decrypt.c
+index 2c2c69a..4038919 100644
+--- a/iked/ikev2_decrypt.c
++++ b/iked/ikev2_decrypt.c
+@@ -145,6 +145,8 @@ ikev2_decrypt_internal(struct ikev2_sa *ike_sa, rc_vchar_t *packet,
+ 	}
+ 	if (!decrypted)
+ 		goto fail;
++	if (decrypted->l == 0 || decrypted->v == NULL)
++		goto fail;
+ 
+ 	d = (uint8_t *)decrypted->v;
+ 	pad_length = d[decrypted->l - 1];
+diff --git a/iked/ikev2_frag.c b/iked/ikev2_frag.c
+index 93ad41e..5712dfe 100644
+--- a/iked/ikev2_frag.c
++++ b/iked/ikev2_frag.c
+@@ -730,6 +730,12 @@ ikev2_frag_recv(struct ikev2_sa *ike_sa, rc_vchar_t *packet,
+ 		     frag_no, total_frags);
+ 		goto fail;
+ 	}
++	if (decrypted->l == 0 || decrypted->v == NULL) {
++		plog(PLOG_PROTOERR, PLOGLOC, NULL,
++		     "ikev2_frag_recv: empty plaintext (frag %u/%u)\n",
++		     frag_no, total_frags);
++		goto fail;
++	}
+ 
+ 	/* Strip padding */
+ 	d = (uint8_t *)decrypted->v;
+diff --git a/iked/ikev2_informational.c b/iked/ikev2_informational.c
+index a27f257..8722020 100644
+--- a/iked/ikev2_informational.c
++++ b/iked/ikev2_informational.c
+@@ -485,8 +485,8 @@ informational_responder_recv(struct ikev2_sa *ike_sa, rc_vchar_t *msg,
+ 				 * binding exactly as the peer computed it. */
+ 				{
+ 					uint8_t *dn;
+-					int dl = ntohs(((struct ikev2_payload_header *)p)->payload_length)
+-					    - sizeof(struct ikev2payl_notify);
++					int dl = get_notify_data_len(
++					    (struct ikev2payl_notify *)p);
+ 					if (dl >= 20) {
+ 						dn = get_notify_data(
+ 						    (struct ikev2payl_notify *)p);
+diff --git a/iked/ikev2_notify.c b/iked/ikev2_notify.c
+index 13991bd..80b4234 100644
+--- a/iked/ikev2_notify.c
++++ b/iked/ikev2_notify.c
+@@ -396,8 +396,7 @@ init_ike_sa_init_recv_notify(struct ikev2_sa *ike_sa, rc_vchar_t *packet,
+ 			rc_vchar_t *gw = 0, *ni = 0;
+ 			uint8_t gwt = 0;
+ 			uint8_t *nd;
+-			int dl = get_payload_length(payload) -
+-			    sizeof(struct ikev2payl_notify);
++			int dl = get_notify_data_len(notify);
+ 
+ 			if (dl < 0) {
+ 				++isakmpstat.malformed_payload;
+@@ -856,9 +855,7 @@ createchild_resp_recv_notify(struct ikev2_sa *ike_sa, rc_vchar_t *msg,
+ 		 * pin would otherwise hide).  (RFC 7296 2.23.) */
+ 		{
+ 			uint8_t *dn;
+-			int dl = ntohs(
+-			    ((struct ikev2_payload_header *)notify)->
+-			    payload_length) - sizeof(struct ikev2payl_notify);
++			int dl = get_notify_data_len(notify);
+ 			if (dl >= 20) {
+ 				dn = get_notify_data(notify);
+ 				if (get_notify_type(notify) ==
+diff --git a/iked/ikev2_qcd.c b/iked/ikev2_qcd.c
+index 2b243f5..b707606 100644
+--- a/iked/ikev2_qcd.c
++++ b/iked/ikev2_qcd.c
+@@ -175,39 +175,64 @@ ikev2_qcd_taker_recv(struct ikev2_sa *ike_sa, rc_vchar_t *packet)
+ {
+ 	struct ikev2_header *ikehdr;
+ 	struct ikev2_payload_header *p;
++	uint8_t *end, *base;
+ 	int type;
+ 
+-	if (!ike_sa || !packet || !ike_sa->qcd_token_peer)
++	if (!ike_sa || !packet || !packet->v || !ike_sa->qcd_token_peer)
++		return 0;
++	if (packet->l < sizeof(struct ikev2_header))
+ 		return 0;
+ 	ikehdr = (struct ikev2_header *)packet->v;
+-	p = (struct ikev2_payload_header *)(ikehdr + 1);
++	end = (uint8_t *)packet->v + packet->l;
++	base = (uint8_t *)(ikehdr + 1);
++	p = (struct ikev2_payload_header *)base;
++	/*
++	 * Stop at ENCRYPTED. ikev2_check_payloads() does not validate
++	 * past that payload, and this walk runs before the ICV check.
++	 * ENCRYPTED's next_payload is the first inner type, not the
++	 * next plaintext payload; following it reads ciphertext.
++	 */
+ 	for (type = ikehdr->next_payload;
+-	     type != IKEV2_NO_NEXT_PAYLOAD;
+-	     POINT_NEXT_PAYLOAD(p, type)) {
++	     type != IKEV2_NO_NEXT_PAYLOAD; ) {
+ 		struct ikev2payl_notify *n;
+-		size_t tot, hdr, dlen;
++		size_t plen, tot, hdr, dlen;
+ 		uint8_t *data;
+ 
+-		if (type != IKEV2_PAYLOAD_NOTIFY)
+-			continue;
+-		n = (struct ikev2payl_notify *)p;
+-		if (get_notify_type(n) != IKEV2_QCD_TOKEN)
+-			continue;
+-		tot = get_payload_length(&n->header);
+-		hdr = sizeof(*n) + n->nh.spi_size;
+-		if (tot < hdr)
+-			continue;
+-		dlen = tot - hdr;
+-		data = get_notify_data(n);
+-		if (n->nh.spi_size != 0 ||
+-		    dlen < IKEV2_QCD_TOKEN_MIN || dlen > IKEV2_QCD_TOKEN_MAX)
+-			continue;	/* RFC 6290 4.1 / 5 */
+-		if (ike_sa->qcd_token_peer->l == dlen &&
+-		    CRYPTO_memcmp(ike_sa->qcd_token_peer->v, data, dlen) == 0) {
+-			isakmp_log(ike_sa, 0, 0, 0, PLOG_INFO, PLOGLOC,
+-				   "QCD_TOKEN match, deleting IKE_SA\n");
+-			return 1;
++		if ((uint8_t *)p < base ||
++		    (size_t)(end - (uint8_t *)p) < sizeof(*p))
++			return 0;
++		if (type == IKEV2_PAYLOAD_ENCRYPTED ||
++		    type == IKEV2_PAYLOAD_ENCRYPTED_AND_AUTHENTICATED_FRAGMENT)
++			break;
++		plen = get_payload_length(p);
++		if (plen < sizeof(*p) ||
++		    (size_t)(end - (uint8_t *)p) < plen)
++			return 0;
++		if (type == IKEV2_PAYLOAD_NOTIFY) {
++			n = (struct ikev2payl_notify *)p;
++			if (plen < sizeof(*n))
++				return 0;
++			if (get_notify_type(n) == IKEV2_QCD_TOKEN) {
++				tot = plen;
++				hdr = sizeof(*n) + n->nh.spi_size;
++				if (tot >= hdr && n->nh.spi_size == 0) {
++					dlen = tot - hdr;
++					data = (uint8_t *)n + hdr;
++					if (dlen >= IKEV2_QCD_TOKEN_MIN &&
++					    dlen <= IKEV2_QCD_TOKEN_MAX &&
++					    ike_sa->qcd_token_peer->l == dlen &&
++					    CRYPTO_memcmp(ike_sa->qcd_token_peer->v,
++						data, dlen) == 0) {
++						isakmp_log(ike_sa, 0, 0, 0,
++						    PLOG_INFO, PLOGLOC,
++						    "QCD_TOKEN match, deleting IKE_SA\n");
++						return 1;
++					}
++				}
++			}
+ 		}
++		type = p->next_payload;
++		p = (struct ikev2_payload_header *)((uint8_t *)p + plen);
+ 	}
+ 	return 0;
+ }
+diff --git a/iked/ikev2_radius.c b/iked/ikev2_radius.c
+index 9621046..1d10633 100644
+--- a/iked/ikev2_radius.c
++++ b/iked/ikev2_radius.c
+@@ -421,14 +421,14 @@ ikev2_radius_verify_response(uint8_t id, const uint8_t *req_auth,
+ 	 * exchange on a worker could not recover the MSK from an Accept. */
+ 	memcpy(resp->req_auth, req_auth, IKEV2_RADIUS_AUTH_LEN);
+ 
+-	/* parse attributes MUST happen before MA check (locate needs them) */
+-	if (radius_parse_attrs(resp, v + IKEV2_RADIUS_HEADER_LEN,
+-			       len - IKEV2_RADIUS_HEADER_LEN) < 0) {
+-		ikev2_radius_response_free(resp);
+-		return NULL;
+-	}
+-
+-	/* Response-Authenticator = MD5(Code+ID+Len+ReqAuth+Attrs+Secret) */
++	/* Verify the Response-Authenticator BEFORE parsing any attribute
++	 * body.  It is MD5(Code+ID+Len+ReqAuth+Attrs+Secret) over the whole
++	 * reply (RFC 2865 s3), so a passing check authenticates the raw
++	 * attribute bytes; parsing then copies only authenticated data
++	 * (defense-in-depth: attributes were previously parsed+allocated
++	 * before any MAC was verified).  The Message-Authenticator
++	 * (RFC 3579), whose HMAC computation needs the parsed attr list to
++	 * locate and zero its own attribute, is checked after the parse. */
+ 	{
+ 		size_t attrl = len - IKEV2_RADIUS_HEADER_LEN;
+ 		size_t blen = 4 + IKEV2_RADIUS_AUTH_LEN + attrl + secret->l;
+@@ -439,7 +439,7 @@ ikev2_radius_verify_response(uint8_t id, const uint8_t *req_auth,
+ 			ikev2_radius_response_free(resp);
+ 			return NULL;
+ 		}
+-		memcpy(b + bo, v, 4);				   bo += 4;
++		memcpy(b + bo, v, 4);			   bo += 4;
+ 		memcpy(b + bo, req_auth, IKEV2_RADIUS_AUTH_LEN);   bo += IKEV2_RADIUS_AUTH_LEN;
+ 		memcpy(b + bo, v + IKEV2_RADIUS_HEADER_LEN, attrl); bo += attrl;
+ 		memcpy(b + bo, secret->v, secret->l);		   bo += secret->l;
+@@ -462,6 +462,13 @@ ikev2_radius_verify_response(uint8_t id, const uint8_t *req_auth,
+ 		}
+ 	}
+ 
++	/* now parse the (authenticated) attributes */
++	if (radius_parse_attrs(resp, v + IKEV2_RADIUS_HEADER_LEN,
++			       len - IKEV2_RADIUS_HEADER_LEN) < 0) {
++		ikev2_radius_response_free(resp);
++		return NULL;
++	}
++
+ 	/* Message-Authenticator (RFC 3579): required on every EAP reply. */
+ 	if (radius_check_msg_auth(resp, v, len, req_auth, secret) < 0) {
+ 		ikev2_radius_response_free(resp);
+diff --git a/iked/ikev2_tcp_srv.c b/iked/ikev2_tcp_srv.c
+index 884f84e..0b365cc 100644
+--- a/iked/ikev2_tcp_srv.c
++++ b/iked/ikev2_tcp_srv.c
+@@ -130,6 +130,13 @@ tcp_srv_listener_fd(void)
+ 	return listener_fd;
+ }
+ 
++/* Cap on concurrently-accepted RFC 9329 streams.  Each accepted stream
++ * costs ~196 KB (embedded decap buf[65535] + 64 KB obuf + 64 KB record)
++ * plus one fd, and the listener is reachable pre-auth from any peer, so
++ * an accept flood must be bounded.  At the cap we stop draining the
++ * kernel backlog; the listen queue fills and further SYNs are dropped. */
++#define TCP_SRV_MAX_CONNS	256
++
+ int
+ tcp_srv_accept_pending(void)
+ {
+@@ -141,6 +148,9 @@ tcp_srv_accept_pending(void)
+ 		struct tcp_stream *st;
+ 		struct tcp_conn *c;
+ 
++		if (tcp_srv_count() >= TCP_SRV_MAX_CONNS)
++			break;
++
+ 		st = tcp_stream_accept(listener_fd, g_dispatch, g_arg);
+ 		if (st == NULL) {
+ 			/* EAGAIN: no more pending; any other errno: stop
+diff --git a/iked/isakmp.c b/iked/isakmp.c
+index 7ff2bde..1f24976 100644
+--- a/iked/isakmp.c
++++ b/iked/isakmp.c
+@@ -904,7 +904,11 @@ isakmp_frag_recv(struct ph1handle *iph1, rc_vchar_t *packet)
+ 			if (ctx->parts[j])
+ 				held += ctx->parts[j]->l;
+ 		}
+-		if (held + data_len > ISAKMP_MAX_REASM) {
++		/* held already includes this fragment (parts[frag_no] was
++		 * allocated above with l = data_len), so compare held
++		 * directly — held + data_len would double-count and
++		 * reject a legitimate reassembly near the cap. */
++		if (held > ISAKMP_MAX_REASM) {
+ 			plog(PLOG_PROTOERR, PLOGLOC, NULL,
+ 			    "IKE fragment reassembly exceeds %d\n",
+ 			    ISAKMP_MAX_REASM);
+@@ -991,6 +995,39 @@ isakmp_frag_purge(struct ph1handle *iph1)
+ 	iph1->frag_chain = NULL;
+ }
+ 
++#ifdef IKEV1
++/* Incomplete IKEv1 fragment reassembly used to leave a ph1 in the
++ * global tree until a later fragment for the same SPI called
++ * isakmp_frag_expire(). A single fragment with a fresh cookie never
++ * comes back, so the handle and its chain lived until process exit.
++ * Count those half-open contexts and drop them on a timer. */
++static int isakmp_frag_half_open;
++
++void
++isakmp_frag_halfopen_disarm(struct ph1handle *iph1)
++{
++	if (iph1 == NULL || !iph1->frag_halfopen)
++		return;
++	iph1->frag_halfopen = 0;
++	if (isakmp_frag_half_open > 0)
++		isakmp_frag_half_open--;
++	if (iph1->frag_sce)
++		SCHED_KILL(iph1->frag_sce);
++}
++
++static void
++isakmp_frag_halfopen_expire(void *p)
++{
++	struct ph1handle *iph1 = p;
++
++	/* scheduler frees this entry after we return */
++	iph1->frag_sce = NULL;
++	isakmp_frag_halfopen_disarm(iph1);
++	remph1(iph1);
++	delph1(iph1);
++}
++#endif
++
+ /*
+  * isakmp packet handler
+  */
+@@ -1169,6 +1206,7 @@ isakmp_handler(int so_isakmp)
+ 	}
+ 
+ 	/* Dispatch the packet to protocol handler by ISAKMP version */
++#ifdef IKEV1
+ 	if (ISAKMP_GETMAJORV(isakmp.v) == ISAKMP_MAJOR_VERSION &&
+ 	    buf->l >= sizeof(struct isakmp) &&
+ 	    ((struct isakmp *)buf->v)->np == ISAKMP_NPTYPE_FRAG) {
+@@ -1189,7 +1227,6 @@ isakmp_handler(int so_isakmp)
+ 	    ((struct isakmp *)buf->v)->np == ISAKMP_NPTYPE_FRAG) {
+ 		isakmp_index_t *index = (isakmp_index_t *)&isakmp;
+ 		struct ph1handle *frag_iph1 = getph1byindex(index);
+-		int frag_temp = 0;	/* frag_iph1 is a temporary context */
+ 		rc_vchar_t *reassembled;
+ 
+ 		if (frag_iph1 == NULL) {
+@@ -1206,6 +1243,14 @@ isakmp_handler(int so_isakmp)
+ 				error = -1;
+ 				goto end;
+ 			}
++			if (isakmp_frag_half_open >= IKED_MAX_HALF_OPEN_SA) {
++				plog(PLOG_PROTOERR, PLOGLOC, 0,
++				     "IKE fragment half-open cap (%d)\n",
++				     IKED_MAX_HALF_OPEN_SA);
++				++isakmpstat.malformed_message;
++				error = -1;
++				goto end;
++			}
+ 
+ 			frag_iph1 = newph1();
+ 			if (frag_iph1 == NULL) {
+@@ -1216,15 +1261,32 @@ isakmp_handler(int so_isakmp)
+ 				goto end;
+ 			}
+ 
+-			frag_temp = 1;
+ 			frag_iph1->side = RESPONDER;
+ 			frag_iph1->etype = isakmp.etype;
+ 			frag_iph1->flags = isakmp.flags;
+ 			frag_iph1->status = PHASE1ST_START;
+ 			frag_iph1->rmconf = getrmconf((struct sockaddr *)&remote);
+-			if (frag_iph1->rmconf != NULL)
+-				frag_iph1->proposal =
+-				    ikev1_conf_to_isakmpsa(frag_iph1->rmconf);
++			if (frag_iph1->rmconf == NULL) {
++				delph1(frag_iph1);
++				plog(PLOG_PROTOERR, PLOGLOC, 0,
++				     "IKE fragment from unconfigured peer %s\n",
++				     rcs_sa2str((struct sockaddr *)&remote));
++				++isakmpstat.malformed_message;
++				error = -1;
++				goto end;
++			}
++			/*
++			 * getrmconf() returns an owned deepcopy; delph1()
++			 * does not free rmconf or proposal. The fragment
++			 * path never reads either — it is only an existence
++			 * check for an acceptable peer — and after
++			 * reassembly ikev1_main re-creates its own handle
++			 * (and its own getrmconf/proposal) from the
++			 * reassembled message. Free the deepcopy now so it
++			 * is not orphaned on the success or expire path.
++			 */
++			rcf_free_remote(frag_iph1->rmconf);
++			frag_iph1->rmconf = NULL;
+ 
+ 			memcpy(&frag_iph1->index, index, sizeof(*index));
+ 
+@@ -1252,6 +1314,16 @@ isakmp_handler(int so_isakmp)
+ 				error = -1;
+ 				goto end;
+ 			}
++			frag_iph1->frag_sce = sched_new(ISAKMP_FRAG_TIMEOUT,
++			    isakmp_frag_halfopen_expire, frag_iph1);
++			if (frag_iph1->frag_sce == NULL) {
++				remph1(frag_iph1);
++				delph1(frag_iph1);
++				error = -1;
++				goto end;
++			}
++			frag_iph1->frag_halfopen = 1;
++			isakmp_frag_half_open++;
+ 
+ 			plog(PLOG_DEBUG, PLOGLOC, 0,
+ 			     "created temporary IKE fragment "
+@@ -1271,16 +1343,22 @@ isakmp_handler(int so_isakmp)
+ 		buf = reassembled;
+ 		memcpy(&isakmp, buf->v, sizeof(isakmp));
+ 
+-		/* Only tear down the temporary context created above; a
+-		 * live Phase 1 found by getph1byindex() (e.g. fragmented
+-		 * MM5/MM6 with certificates) must survive reassembly --
+-		 * delph1() does not unbind its ph2tree. */
+-		if (frag_temp) {
++		/* Tear down the fragment reassembly context and let
++		 * ikev1_main re-create its own handle from the reassembled
++		 * message. Gate on frag_halfopen (persistent on the handle),
++		 * not on whether this packet created it: a later fragment
++		 * completing the exchange has frag_halfopen == 1 too. A live
++		 * Phase 1 found by getph1byindex() (e.g. fragmented MM5/MM6
++		 * with certificates) has frag_halfopen == 0 and must survive
++		 * -- delph1() does not unbind its ph2tree. delph1() disarms
++		 * the half-open timer, so the cap is restored exactly once. */
++		if (frag_iph1->frag_halfopen) {
+ 			remph1(frag_iph1);
+ 			delph1(frag_iph1);
+ 		}
+ 		frag_iph1 = NULL;
+ 	}
++#endif
+ 	switch (ISAKMP_GETMAJORV(isakmp.v)) {
+ #ifdef IKEV1
+ 	case ISAKMP_MAJOR_VERSION:
+@@ -1587,8 +1665,12 @@ isakmp_check_proposal_syntax(struct isakmp_domain *doi,
+ 	int err;
+ 
+ 	if (payload_length <= 0) {
+-		/* no proposal exist */
+-		return 0;
++		/* An SA payload with no proposals is malformed (RFC 7296
++		 * s3.3: SA contains >= 1 proposal).  Refusing here also stops
++		 * isakmp_parse_proposal() from reading a proposal header off
++		 * the empty region into the following payload (pre-auth heap
++		 * OOB read). */
++		return ISAKMP_NTYPE_PAYLOAD_MALFORMED;
+ 	}
+ 
+ 	last_proposal_number = -1;
+@@ -1764,11 +1846,28 @@ isakmp_parse_proposal(struct isakmp_domain *doi, uint8_t *payload_ptr,
+ 	if (!prop_array)
+ 		return 0;
+ 
++	/* Defense-in-depth: never parse a zero-length proposal region, and
++	 * never read a proposal header or walk past the SA payload's proposal
++	 * region, even if the syntax pre-pass was bypassed.  The proposal
++	 * header (incl. its 16-bit length) is attacker-controlled; an empty SA
++	 * (payload_length 0) previously let this loop read a fake proposal off
++	 * the following payload (pre-auth heap OOB read). */
++	if (payload_length <= 0)
++		goto fail;
++
+ 	p = payload_ptr;
+ 	type = ISAKMP_NPTYPE_P;
+ 	while (type != ISAKMP_NPTYPE_NONE) {
++		if ((size_t)(p - payload_ptr) + sizeof(struct isakmp_pl_p) >
++		    (size_t)payload_length)
++			goto fail;
+ 		prop = (struct isakmp_pl_p *)p;
+ 		proplen = get_payload_length(p);
++		if (proplen <
++			(int)(sizeof(struct isakmp_pl_p) + prop->spi_size) ||
++		    (size_t)(p - payload_ptr) + (size_t)proplen >
++		    (size_t)payload_length)
++			goto fail;
+ 
+ 		plog(PLOG_DEBUG, PLOGLOC, NULL,
+ 		     "proposal #%u len=%d\n", prop->p_no, proplen);
+diff --git a/iked/isakmp_var.h b/iked/isakmp_var.h
+index 781852a..ab55e75 100644
+--- a/iked/isakmp_var.h
++++ b/iked/isakmp_var.h
+@@ -86,6 +86,7 @@ extern int isakmp_open (void);
+ extern void isakmp_close (void);
+ extern int isakmp_send (struct ph1handle *, rc_vchar_t *);
+ extern int isakmp_sendfrags(struct ph1handle *, rc_vchar_t*);extern void isakmp_frag_purge(struct ph1handle *);
++extern void isakmp_frag_halfopen_disarm(struct ph1handle *);
+ 
+ /*  extern void isakmp_ph1resend_stub (void *); */
+ extern int isakmp_ph1resend (struct ph1handle *);
+diff --git a/iked/notifytest.c b/iked/notifytest.c
+index 19c0767..50116c6 100644
+--- a/iked/notifytest.c
++++ b/iked/notifytest.c
+@@ -91,6 +91,35 @@ main(int argc, char *argv[])
+ 
+ 	test_init(argv[0]);
+ 
++	/*
++	 * get_notify_data_len(): the data starts AFTER the SPI
++	 * (get_notify_data), so its length must subtract spi_size too.
++	 * REDIRECT, the NAT_DETECTION digest pin and the INFORMATIONAL
++	 * NAT_D echo computed it without the SPI and then read 20+ bytes at
++	 * get_notify_data(): a notify claiming spi_size 255 with 20 bytes of
++	 * data made them read up to 255 bytes past the payload (REDIRECT and
++	 * the IKE_SA_INIT digests are pre-authentication).
++	 */
++	{
++		uint8_t b[sizeof(struct ikev2payl_notify) + 64];
++		struct ikev2payl_notify *n = (struct ikev2payl_notify *)b;
++
++		memset(b, 0, sizeof(b));
++		n->nh.spi_size = 255;
++		put_uint16(&n->header.payload_length,
++		    sizeof(struct ikev2payl_notify) + 20);
++		ck(get_notify_data_len(n) == -1,
++		    "spi_size larger than the payload: no data (-1)");
++		n->nh.spi_size = 4;
++		put_uint16(&n->header.payload_length,
++		    sizeof(struct ikev2payl_notify) + 4 + 20);
++		ck(get_notify_data_len(n) == 20, "SPI 4 + 20 data octets: 20");
++		n->nh.spi_size = 0;
++		put_uint16(&n->header.payload_length,
++		    sizeof(struct ikev2payl_notify));
++		ck(get_notify_data_len(n) == 0, "empty notify: 0");
++	}
++
+ 	/*
+ 	 * Error-type notifies: each must be reported (non-zero) so the
+ 	 * CREATE_CHILD_SA request is treated as failed (RFC 7296 §2.7).
+diff --git a/iked/qcdtest.c b/iked/qcdtest.c
+new file mode 100644
+index 0000000..21f14e5
+--- /dev/null
++++ b/iked/qcdtest.c
+@@ -0,0 +1,103 @@
++/* Pre-authentication QCD walker regressions. No secret file is opened. */
++#include "config.h"
++#include <sys/types.h>
++#include <sys/mman.h>
++#include <unistd.h>
++#include <getopt.h>
++#include "racoon.h"
++#include "plog.h"
++#include "isakmp.h"
++#include "isakmp_impl.h"
++#include "ikev2.h"
++#include "ikev2_impl.h"
++#include "test_util.h"
++TEST_MAIN_STUBS()
++
++int main(int argc, char **argv)
++{
++    struct ikev2_sa sa;
++    struct ikev2_header *h;
++    struct ikev2_payload_header *p;
++    struct ikev2payl_notify *n;
++    rc_vchar_t packet;
++    long pagesz = sysconf(_SC_PAGESIZE);
++    unsigned char *mem;
++    size_t len;
++    (void)argc;
++    test_init(argv[0]);
++    memset(&sa, 0, sizeof(sa));
++    sa.qcd_token_peer = rc_vmalloc(16);
++    if (!sa.qcd_token_peer || pagesz <= 0) return 1;
++    memset(sa.qcd_token_peer->v, 0x5a, 16);
++    mem = mmap(NULL, (size_t)pagesz * 2, PROT_READ | PROT_WRITE,
++        MAP_PRIVATE | MAP_ANON, -1, 0);
++    if (mem == MAP_FAILED || mprotect(mem + pagesz, (size_t)pagesz, PROT_NONE))
++        return 1;
++    /* ENCRYPTED's np names an inner payload, not another cleartext header.
++     * The next byte is an inaccessible page even without sanitizers. */
++    len = sizeof(*h) + sizeof(*p);
++    packet.v = mem + pagesz - len; packet.l = len;
++    memset(packet.v, 0, len);
++    h = (struct ikev2_header *)packet.v;
++    p = (struct ikev2_payload_header *)(h + 1);
++    h->next_payload = IKEV2_PAYLOAD_ENCRYPTED;
++    set_payload_header(p, IKEV2_PAYLOAD_NOTIFY, sizeof(*p));
++    TEST_CHECK(ikev2_qcd_taker_recv(&sa, &packet) == 0);
++    h->next_payload = IKEV2_PAYLOAD_ENCRYPTED_AND_AUTHENTICATED_FRAGMENT;
++    TEST_CHECK(ikev2_qcd_taker_recv(&sa, &packet) == 0);
++    /* Red-capable ENCRYPTED boundary: an ENCRYPTED payload whose Length is
++     * the generic header and whose trailing in-packet bytes are a MATCHING
++     * QCD token. Stopping at ENCRYPTED returns 0; if the stop is removed the
++     * walker advances past it, consumes the token and returns 1 -> red.
++     * Built on a private buffer so the short guard-page packet below stays
++     * intact for the truncated-notify and vendor-id rows. */
++    {
++        unsigned char redbuf[128];
++        struct ikev2_header *rh;
++        struct ikev2_payload_header *rp;
++        struct ikev2payl_notify *rn;
++        rc_vchar_t rpkt;
++
++        len = sizeof(*h) + 2 * sizeof(*p) + sizeof(*n) + 16;
++        memset(redbuf, 0, sizeof(redbuf));
++        rh = (struct ikev2_header *)redbuf;
++        rh->next_payload = IKEV2_PAYLOAD_ENCRYPTED;
++        rp = (struct ikev2_payload_header *)(rh + 1);
++        set_payload_header(rp, IKEV2_PAYLOAD_NOTIFY, sizeof(*rp));
++        rn = (struct ikev2payl_notify *)(rp + 1);
++        set_payload_header(&rn->header, IKEV2_NO_NEXT_PAYLOAD,
++            sizeof(*rn) + 16);
++        put_uint16(&rn->nh.notify_message_type, IKEV2_QCD_TOKEN);
++        memcpy(rn + 1, sa.qcd_token_peer->v, 16);
++        rpkt.v = redbuf; rpkt.l = len;
++        TEST_CHECK(ikev2_qcd_taker_recv(&sa, &rpkt) == 0);
++    }
++    /* A truncated Notify has a generic header but no notify type. */
++    h->next_payload = IKEV2_PAYLOAD_NOTIFY;
++    TEST_CHECK(ikev2_qcd_taker_recv(&sa, &packet) == 0);
++    /* Bounds on generic payload length/advance. */
++    h->next_payload = IKEV2_PAYLOAD_VENDOR_ID;
++    put_uint16(&p->payload_length, 65535);
++    TEST_CHECK(ikev2_qcd_taker_recv(&sa, &packet) == 0);
++    put_uint16(&p->payload_length, 0);
++    TEST_CHECK(ikev2_qcd_taker_recv(&sa, &packet) == 0);
++    /* Positive control: a real unencrypted matching token is accepted. */
++    len = sizeof(*h) + sizeof(*n) + 16;
++    packet.v = mem + pagesz - len; packet.l = len;
++    memset(packet.v, 0, len);
++    h = (struct ikev2_header *)packet.v;
++    h->next_payload = IKEV2_PAYLOAD_NOTIFY;
++    n = (struct ikev2payl_notify *)(h + 1);
++    set_payload_header(&n->header, IKEV2_NO_NEXT_PAYLOAD, sizeof(*n) + 16);
++    put_uint16(&n->nh.notify_message_type, IKEV2_QCD_TOKEN);
++    memcpy(n + 1, sa.qcd_token_peer->v, 16);
++    TEST_CHECK(ikev2_qcd_taker_recv(&sa, &packet) == 1);
++    ((unsigned char *)(n + 1))[15] ^= 1;
++    TEST_CHECK(ikev2_qcd_taker_recv(&sa, &packet) == 0);
++    /* Header itself truncated against the same guard page. */
++    packet.v = mem + pagesz - 1; packet.l = 1;
++    TEST_CHECK(ikev2_qcd_taker_recv(&sa, &packet) == 0);
++    munmap(mem, (size_t)pagesz * 2);
++    rc_vfree(sa.qcd_token_peer);
++    return test_exit_status();
++}
+diff --git a/iked/script.c b/iked/script.c
+index 27029c3..3e82ec0 100644
+--- a/iked/script.c
++++ b/iked/script.c
+@@ -291,19 +291,24 @@ ikev1_migrate_script_hook(struct ph1handle *iph1,
+ 	char	**envp = NULL;
+ 	size_t	envc = 1;
+ 
++	/* no migrate hook configured: nothing to run.  Without this the
++	 * child execve()d a NULL path (UB) and envp leaked every move. */
++	if (iph1 == NULL || iph1->rmconf == NULL ||
++	    ikev1_script(iph1->rmconf, SCRIPT_MIGRATE) == NULL)
++		return;
+ 	if (env_add_addr(old_src, "OLD_SRC", NULL, &envp, &envc) ||
+ 	    env_add_addr(old_dst, "OLD_DST", NULL, &envp, &envc) ||
+ 	    env_add_addr(new_src, "NEW_SRC", NULL, &envp, &envc) ||
+ 	    env_add_addr(new_dst, "NEW_DST", NULL, &envp, &envc))
+-		return;
++		goto out;
+ 
+ 	if (script_exec(ikev1_script(iph1->rmconf, SCRIPT_MIGRATE),
+-			SCRIPT_MIGRATE, envp) != 0) {
++			SCRIPT_MIGRATE, envp) != 0)
+ 		plog(PLOG_INTERR, PLOGLOC, NULL,
+ 		     "Script %s execution failed\n",
+ 		     script_names[SCRIPT_MIGRATE]);
+-		return;
+-	}
++out:
++	script_env_free(envp);
+ }
+ #endif
+ 
+@@ -636,19 +641,24 @@ ikev2_migrate_script_hook(struct ikev2_sa *ike_sa,
+ 	char	**envp = NULL;
+ 	size_t	envc = 1;
+ 
++	/* no migrate hook configured: nothing to run.  Without this the
++	 * child execve()d a NULL path (UB) and envp leaked every move. */
++	if (ike_sa == NULL || ike_sa->rmconf == NULL ||
++	    ikev2_script(ike_sa->rmconf, SCRIPT_MIGRATE) == NULL)
++		return;
+ 	if (env_add_addr(old_src, "OLD_SRC", NULL, &envp, &envc) ||
+ 	    env_add_addr(old_dst, "OLD_DST", NULL, &envp, &envc) ||
+ 	    env_add_addr(new_src, "NEW_SRC", NULL, &envp, &envc) ||
+ 	    env_add_addr(new_dst, "NEW_DST", NULL, &envp, &envc))
+-		return;
++		goto out;
+ 
+ 	if (script_exec(ikev2_script(ike_sa->rmconf, SCRIPT_MIGRATE),
+-			SCRIPT_MIGRATE, envp) != 0) {
++			SCRIPT_MIGRATE, envp) != 0)
+ 		plog(PLOG_INTERR, PLOGLOC, NULL,
+ 		     "Script %s execution failed\n",
+ 		     script_names[SCRIPT_MIGRATE]);
+-		return;
+-	}
++out:
++	script_env_free(envp);
+ }
+ 
+ static int
 diff --git a/lib/Makefile.am b/lib/Makefile.am
-index 147b892..6cb577c 100644
+index 147b892..dd29408 100644
 --- a/lib/Makefile.am
 +++ b/lib/Makefile.am
 @@ -19,11 +19,16 @@ else
@@ -142,7 +1054,7 @@ index 147b892..6cb577c 100644
  # NOTE: keep the libtool version-info at the default 0:0:0 (soname
  # libracoon.so.0). Bumping it to 1:0:0 (libracoon.so.1) IS the right ABI-drift
  # guard, but it is a coordinated deploy: every consumer (iked/spmd/kinkd) must
-@@ -69,5 +74,17 @@ xfrmnatt_LDADD = libracoon.la
+@@ -69,5 +74,37 @@ xfrmnatt_LDADD = libracoon.la
  xfrmtmpl_SOURCES = xfrmtmpl.c
  xfrmtmpl_LDADD = libracoon.la
  endif
@@ -158,6 +1070,26 @@ index 147b892..6cb577c 100644
 +	plog.lo safefile.lo version.lo rbuf.lo addresspool.lo rcpfk_util.lo \
 +	$(LTLIBOBJS) -lpcap -lpthread $(R2DP_LIBS)
 +endif
++
++# addresspool_test exercises lib/addresspool.c + the addresspool config
++# parsing in lib/cfsetup.c (AP-01..AP-05): full-candidate bytes/lower bound
++# for assign_ip6intf, ctor-NULL on allocation failure, lossless move that
++# preserves reservations even under an injected allocator failure,
++# exhaustion/no-wrap at the address-space maximum, and config-parser
++# rejection of overlapping same-family ranges.  It links the real
++# addresspool/cfsetup objects and fault-injects malloc/calloc/free
++# (--wrap, same pattern as vmbuf_test); the exhaustion probes are bounded
++# with an alarm(5) so an unbounded wrap cannot hang the suite.  No kernel
++# state touched.  Extensionless test -> the sample-wrapper LOG_COMPILER
++# passes the (ignored) sample config; main() runs its own probes.
++TESTS += addresspool_test
++check_PROGRAMS += addresspool_test
++addresspool_test_SOURCES = addresspool_test.c
++addresspool_test_LDADD = vmbuf.lo rc_type.lo rc_net.lo rc_str.lo if_spmd.lo \
++	cfsetup.lo rc_pcap.lo cftoken.lo cfparse.lo pidfile.lo sd_listenfds.lo \
++	plog.lo safefile.lo version.lo rbuf.lo addresspool.lo rcpfk_util.lo \
++	$(LTLIBOBJS) -lpcap -lpthread
++addresspool_test_LDFLAGS = -Wl,--wrap=malloc -Wl,--wrap=calloc -Wl,--wrap=free
  
  BUILT_SOURCES = cfparse.h
 diff --git a/lib/acinclude.m4 b/lib/acinclude.m4
@@ -237,6 +1169,648 @@ index bb89924..92cf6e2 100644
  ])
  
  dnl
+diff --git a/lib/addresspool.c b/lib/addresspool.c
+index 32e8000..16b929f 100644
+--- a/lib/addresspool.c
++++ b/lib/addresspool.c
+@@ -54,7 +54,7 @@ af_addrsize(int af)
+ 	}
+ }
+ 
+-static void
++static int
+ addrbits_incr(int af, uint8_t *octets)
+ {
+ 	size_t i, len;
+@@ -62,10 +62,11 @@ addrbits_incr(int af, uint8_t *octets)
+ 	len = af_addrsize(af);
+ 	for (i = len; i-- > 0; ) {
+ 		if (++octets[i] != 0)
+-			return;
++			return 0;	/* normal increment */
+ 	}
+ 
+-	/* shouldn't reach here */
++	/* all bytes carried: increment wrapped past the address-space maximum */
++	return -1;
+ }
+ 
+ 
+@@ -102,6 +103,8 @@ rc_addrpool_item_new(void)
+ 	struct rcf_address_pool_item	*pool;
+ 
+ 	pool = rc_malloc(sizeof(struct rcf_address_pool_item));
++	if (!pool)
++		return NULL;
+ 	LIST_INIT(&pool->lease_list);
+ 	return pool;
+ }
+@@ -162,12 +165,16 @@ rc_addrpool_alloc_any(struct rcf_addresspool *conf, int af)
+ 		 * try if it's possible to assign one
+ 		 * XXX need better algorithm
+ 		 */
+-		for (memcpy(addr, &i->start, addrsize);
+-		     memcmp(addr, &i->end, addrsize) <= 0;
+-		     addrbits_incr(af, addr)) {
+-
+-			if (addrpool_check(i, addr) != 0)
++		memcpy(addr, &i->start, addrsize);
++		for (;;) {
++			if (memcmp(addr, &i->end, addrsize) > 0)
++				break;	/* exhausted this range */
++
++			if (addrpool_check(i, addr) != 0) {
++				if (addrbits_incr(af, addr))
++					break;	/* wrapped past address-space maximum; don't roll below start */
+ 				continue;
++			}
+ 
+ 			/*
+ 			 * OK.  Assign it.
+@@ -257,11 +264,18 @@ rc_addrpool_assign_ip6intf(struct rcf_addresspool *conf, uint8_t *addr)
+ 		memcpy(&a, i->start, ip6prefix_bytes);
+ 		memcpy(&a.s6_addr[ip6intf_id], &addr[ip6intf_id], ip6intf_id_bytes);
+ 		while (memcmp(a.s6_addr, i->end, sizeof(struct in6_addr)) <= 0) {
+-			if (addrpool_check(i, a.s6_addr) == 0) {
++			/* reject candidates below the configured start:
++			 * the pool prefix is authoritative, so a constructed
++			 * candidate under i->start must not be leased. */
++			if (memcmp(a.s6_addr, i->start, sizeof(struct in6_addr)) >= 0 &&
++			    addrpool_check(i, a.s6_addr) == 0) {
+ 				struct rcf_address *n;
+ 
+-				/* ok.  use it */
+-				n = rc_address_new(AF_INET6, addr,
++				/* ok.  use it.  store the SAME full candidate the
++				 * checks/lease-list used (pool prefix + interface
++				 * identifier), so the stored, checked and returned
++				 * bytes are identical and duplicate rejection works. */
++				n = rc_address_new(AF_INET6, a.s6_addr,
+ 						   IPV6_ADDRESS_PREFIX_LEN, 0,
+ 						   &i->lease_list);
+ 				if (!n)
+@@ -274,6 +288,8 @@ rc_addrpool_assign_ip6intf(struct rcf_addresspool *conf, uint8_t *addr)
+ 				if (++a.s6_addr[p] != 0)
+ 					break;
+ 			}
++			if (p == (size_t)-1)
++				break;	/* prefix wrapped past IPv6 max; exhausted, don't roll below start */
+ 		}
+ 	}
+ 	/* no appropriate prefix found */
+@@ -286,24 +302,20 @@ rc_addrpool_assign_ip6intf(struct rcf_addresspool *conf, uint8_t *addr)
+  */
+ void
+ rc_addrpool_move(struct rcf_address_list_head *dest,
+-	      struct rcf_address_list_head *src)
++      struct rcf_address_list_head *src)
+ {
+ 	struct rcf_address	*a;
+ 	struct rcf_address	*a_next;
+-	struct rcf_address	*new_a;
+ 
++	/* Relink the SAME lease nodes: link_pool stays in the pool's
++	 * lease_list (so the reservation and uniqueness are preserved and
++	 * there is no allocation, hence no failure path and no dropped
++	 * reservation), only link_sa moves src -> dest. */
+ 	for (a = LIST_FIRST(src); a; a = a_next) {
+-		new_a = rc_address_new(a->af, a->address, a->prefixlen,
+-				       &a->expiry, a->pool_head);
+-		if (!new_a) {
+-			plog(PLOG_INTERR, PLOGLOC, NULL,
+-			     "failed allocating memory\n");
+-		} else {
+-			LIST_INSERT_HEAD(dest, new_a, link_sa);
+-		}
+-
+ 		a_next = LIST_NEXT(a, link_sa);
+-		rc_addrpool_release_addr(a);
++		if (a->link_sa.le_prev)
++			LIST_REMOVE(a, link_sa);
++		LIST_INSERT_HEAD(dest, a, link_sa);
+ 	}
+ }
+ 
+diff --git a/lib/addresspool_test.c b/lib/addresspool_test.c
+new file mode 100644
+index 0000000..0a07c4b
+--- /dev/null
++++ b/lib/addresspool_test.c
+@@ -0,0 +1,426 @@
++/* $Id$ */
++/*
++ * addresspool_test.c -- in-tree regression tests for lib/addresspool.c and
++ * the addresspool config parsing in lib/cfsetup.c (AP-01..AP-05).
++ *
++ * AP-01  rc_addrpool_assign_ip6intf stores/returns/leases the FULL constructed
++ *        candidate (pool prefix + interface-ID), not the raw peer bytes, and
++ *        rejects constructed candidates below the configured start.
++ * AP-02  rc_addrpool_item_new returns NULL (instead of SIGSEGV) when malloc
++ *        fails.
++ * AP-03  rc_addrpool_move relinks the SAME lease nodes (no allocation, no
++ *        failure path), so a move never drops a reservation even under an
++ *        injected allocator failure.
++ * AP-04  exhaustion guards: a range ending at the address-space (or IPv6
++ *        prefix) maximum must FAIL further allocation instead of wrapping
++ *        below the configured start.
++ * AP-05  the config parser rejects overlapping same-family ranges within one
++ *        addresspool.
++ *
++ * Links the real addresspool.lo / cfsetup.lo objects and provides
++ * -Wl,--wrap=malloc/--wrap=calloc/--wrap=free fault injection (same pattern
++ * as vmbuf_test).  The exhaustion probes are bounded (tiny ranges) with an
++ * alarm(5) time-out so an unbounded wrap on the old code cannot hang the
++ * suite.
++ */
++
++#ifdef HAVE_CONFIG_H
++#include "config.h"
++#endif
++
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <signal.h>
++#include <unistd.h>
++#include <sys/types.h>
++#include <netinet/in.h>
++#include <arpa/inet.h>
++
++#include "racoon.h"
++#include "addresspool.h"
++
++/* -------- allocator fault injection (--wrap=malloc/--wrap=calloc/--wrap=free) */
++static int g_fail_next = 0;	/* fail the next malloc/calloc, then clear */
++static long g_allocs = 0;
++
++extern void *__real_malloc(size_t);
++extern void *__real_calloc(size_t, size_t);
++extern void __real_free(void *);
++
++void *__wrap_malloc(size_t sz)
++{
++	if (g_fail_next) { g_fail_next = 0; return NULL; }
++	g_allocs++;
++	return __real_malloc(sz);
++}
++void *__wrap_calloc(size_t n, size_t sz)
++{
++	if (g_fail_next) { g_fail_next = 0; return NULL; }
++	g_allocs++;
++	return __real_calloc(n, sz);
++}
++void __wrap_free(void *p)
++{
++	__real_free(p);
++}
++
++/* -------- harness */
++static int g_failures = 0;
++static const char *g_probe = "?";
++
++#define CHECK(cond, name) \
++	do { if (cond) printf("ok:   %s\n", name); \
++	     else { printf("FAIL: %s\n", name); g_failures++; } } while (0)
++
++static void on_alarm(int sig)
++{
++	static const char m[] = "\n[addresspool_test] TIMEOUT in probe: ";
++	(void)sig;
++	(void)write(2, m, sizeof(m) - 1);
++	(void)write(2, g_probe, strlen(g_probe));
++	(void)write(2, "\n", 1);
++	_exit(1);
++}
++
++static int eq4(const uint8_t *a, const char *s)
++{
++	struct in_addr x;
++	inet_pton(AF_INET, s, &x);
++	return memcmp(a, &x, 4) == 0;
++}
++
++static int eq6(const uint8_t *a, const char *s)
++{
++	struct in6_addr x;
++	inet_pton(AF_INET6, s, &x);
++	return memcmp(a, &x, 16) == 0;
++}
++
++static struct rcf_addresspool *new_cfg(void)
++{
++	struct rcf_addresspool *c = malloc(sizeof(*c));
++	if (!c) return NULL;
++	memset(c, 0, sizeof(*c));
++	LIST_INIT(&c->pool_list);
++	return c;
++}
++
++static struct rcf_address_pool_item *
++add_range(struct rcf_addresspool *c, int af, const char *start, const char *end)
++{
++	struct rcf_address_pool_item *p = rc_addrpool_item_new();
++	if (!p) return NULL;
++	p->af = af;
++	if (inet_pton(af, start, p->start) != 1 ||
++	    inet_pton(af, end, p->end) != 1) {
++		free(p);
++		return NULL;
++	}
++	LIST_INSERT_HEAD(&c->pool_list, p, link);
++	return p;
++}
++
++/* release every lease held by a pool item, then the item. */
++static void free_pool_item(struct rcf_address_pool_item *p)
++{
++	struct rcf_address *a, *n;
++	if (!p) return;
++	for (a = LIST_FIRST(&p->lease_list); a; a = n) {
++		n = LIST_NEXT(a, link_pool);
++		rc_addrpool_release_addr(a);
++	}
++	free(p);
++}
++
++static void free_list(struct rcf_addresspool *c)
++{
++	struct rcf_address_pool_item *p, *n;
++	if (!c) return;
++	for (p = LIST_FIRST(&c->pool_list); p; p = n) {
++		n = LIST_NEXT(p, link);
++		free_pool_item(p);
++	}
++	free(c);
++}
++
++/* -------- AP-01: assign_ip6intf stores full prefix+intf, lower bound */
++static void test_ap01(void)
++{
++	struct rcf_addresspool *c;
++	uint8_t peer[16];
++	struct rcf_address *a, *d;
++	uint8_t a1[16], a2[16];
++	struct rcf_address *pl, *b;
++
++	printf("== AP-01 ==\n");
++
++	/* (a) exact returned bytes = pool prefix + interface-ID, membership,
++	 * duplicate rejection, pool prefix authoritative (peer high 64 is 0).
++	 * Single /64 prefix so an occupied candidate cannot roll to another
++	 * prefix -- duplicate rejection must yield NULL. */
++	c = new_cfg(); CHECK(c != NULL, "AP-01 cfg alloc");
++	add_range(c, AF_INET6, "2001:db8::10", "2001:db8::20");
++	inet_pton(AF_INET6, "::15", peer);
++	a = rc_addrpool_assign_ip6intf(c, peer);
++	CHECK(a != NULL, "AP-01a assign_ip6intf non-NULL");
++	if (a) {
++		CHECK(eq6(a->address, "2001:db8::15"),
++		      "AP-01a exact bytes = pool prefix + intf-id");
++		/* the upper 64 bits must be the pool prefix, not the peer's 0 */
++		{
++			uint8_t hi[8];
++			memcpy(hi, a->address, 8);
++			CHECK(memcmp(hi,
++			    "\x20\x01\x0d\xb8\x00\x00\x00\x00", 8) == 0,
++			      "AP-01a stored high 64 = pool prefix");
++		}
++	}
++	/* duplicate: same candidate must now be rejected (no other prefix) */
++	d = rc_addrpool_assign_ip6intf(c, peer);
++	CHECK(d == NULL, "AP-01a duplicate candidate rejected");
++	free_list(c);
++
++	/* (b) constructed candidate below the configured start is rejected */
++	c = new_cfg();
++	add_range(c, AF_INET6, "2001:db8:0:1::1", "2001:db8:0:1::ffff");
++	memset(peer, 0, sizeof(peer));	/* interface-ID = 0 */
++	a = rc_addrpool_assign_ip6intf(c, peer);
++	CHECK(a == NULL, "AP-01b candidate below start rejected");
++	free_list(c);
++
++	/* (c) occupied candidate forces the next prefix to be tried, and the
++	 * returned bytes carry that prefix. */
++	c = new_cfg();
++	add_range(c, AF_INET6, "2001:db8::", "2001:db8:0:1::ffff");
++	inet_pton(AF_INET6, "2001:db8::1", a1);
++	pl = rc_addrpool_assign(c, AF_INET6, a1);
++	CHECK(pl != NULL, "AP-01c pre-lease first-prefix candidate");
++	memset(peer, 0, sizeof(peer)); peer[15] = 1;	/* ::1 */
++	b = rc_addrpool_assign_ip6intf(c, peer);
++	CHECK(b != NULL, "AP-01c next prefix tried");
++	if (b)
++		CHECK(eq6(b->address, "2001:db8:0:1::1"),
++		      "AP-01c exact bytes at next prefix");
++	free_list(c);
++}
++
++/* -------- AP-02: ctor NULL on allocation failure */
++static void test_ap02(void)
++{
++	struct rcf_address_pool_item *p;
++
++	printf("== AP-02 ==\n");
++	g_fail_next = 1;
++	p = rc_addrpool_item_new();
++	g_fail_next = 0;
++	CHECK(p == NULL, "AP-02 rc_addrpool_item_new NULL on alloc failure");
++	if (p) free(p);
++}
++
++/* -------- AP-03: move preserves reservations, no failure path */
++static void test_ap03(void)
++{
++	struct rcf_addresspool *c;
++	struct rcf_address_list_head src, dst;
++	struct rcf_address *x1, *x2, *it, *again1, *again2;
++	uint8_t x1b[16], x2b[16];
++	int n;
++
++	printf("== AP-03 ==\n");
++	c = new_cfg();
++	add_range(c, AF_INET, "192.168.1.1", "192.168.1.5");
++	LIST_INIT(&src); LIST_INIT(&dst);
++
++	x1 = rc_addrpool_alloc_any(c, AF_INET);
++	x2 = rc_addrpool_alloc_any(c, AF_INET);
++	CHECK(x1 != NULL && x2 != NULL, "AP-03 alloc two leases");
++	if (!x1 || !x2) return;
++	LIST_INSERT_HEAD(&src, x1, link_sa);
++	LIST_INSERT_HEAD(&src, x2, link_sa);
++	memcpy(x1b, x1->address, 16);
++	memcpy(x2b, x2->address, 16);
++
++	/* inject an allocator failure: the new relink move has no allocation,
++	 * so it must NOT drop either reservation.  Check BOTH leases, since the
++	 * pre-fix loop's injected-failure victim is whichever node is at the
++	 * head of src. */
++	g_fail_next = 1;
++	rc_addrpool_move(&dst, &src);
++	g_fail_next = 0;
++
++	again1 = rc_addrpool_assign(c, AF_INET, x1b);
++	again2 = rc_addrpool_assign(c, AF_INET, x2b);
++	CHECK((again1 == NULL) && (again2 == NULL),
++	      "AP-03 both reservations preserved (not reassignable)");
++	CHECK(LIST_FIRST(&src) == NULL, "AP-03 src list emptied");
++	n = 0;
++	for (it = LIST_FIRST(&dst); it; it = LIST_NEXT(it, link_sa))
++		n++;
++	CHECK(n == 2, "AP-03 destination holds both leases");
++	free_list(c);
++}
++
++/* -------- AP-04: exhaustion / no wrap below start */
++static void test_ap04(void)
++{
++	struct rcf_addresspool *c;
++	struct rcf_address *s1, *s2, *t1, *t2, *t3, *pv, *pv2;
++	uint8_t maxad[16], peer[16];
++
++	printf("== AP-04 ==\n");
++
++	/* IPv4 singleton at the max address: next alloc must be NULL, not 0.0.0.0 */
++	c = new_cfg();
++	add_range(c, AF_INET, "255.255.255.255", "255.255.255.255");
++	s1 = rc_addrpool_alloc_any(c, AF_INET);
++	CHECK(s1 != NULL && eq4(s1->address, "255.255.255.255"),
++	      "AP-04 v4 singleton-at-max leased");
++	s2 = rc_addrpool_alloc_any(c, AF_INET);
++	CHECK(s2 == NULL, "AP-04 v4 no wrap below start (NULL on 2nd alloc)");
++	free_list(c);
++
++	/* IPv4 range ending at max, fully leased: 3rd alloc must be NULL. */
++	c = new_cfg();
++	add_range(c, AF_INET, "255.255.255.254", "255.255.255.255");
++	t1 = rc_addrpool_alloc_any(c, AF_INET);
++	t2 = rc_addrpool_alloc_any(c, AF_INET);
++	CHECK(t1 != NULL && t2 != NULL, "AP-04 v4 two max-ending leases");
++	t3 = rc_addrpool_alloc_any(c, AF_INET);
++	CHECK(t3 == NULL, "AP-04 v4 exhausted-at-max returns NULL");
++	free_list(c);
++
++	/* IPv6 prefix path: singleton at the prefix maximum, occupied; a
++	 * further ip6intf assignment must fail, not wrap below start.
++	 * (bounded with alarm so the old unbounded prefix loop cannot hang.) */
++	alarm(5); g_probe = "AP-04 ip6intf exhaustion";
++	c = new_cfg();
++	add_range(c, AF_INET6, "ffff:ffff:ffff:ffff:0:0:0:1",
++	                    "ffff:ffff:ffff:ffff:0:0:0:1");
++	inet_pton(AF_INET6, "ffff:ffff:ffff:ffff:0:0:0:1", maxad);
++	pv = rc_addrpool_assign(c, AF_INET6, maxad);
++	CHECK(pv != NULL, "AP-04 ip6 max pre-leased");
++	memset(peer, 0, sizeof(peer)); peer[15] = 1;	/* interface-ID 1 */
++	pv2 = rc_addrpool_assign_ip6intf(c, peer);
++	CHECK(pv2 == NULL, "AP-04 ip6intf exhausted (no wrap below start)");
++	alarm(0);
++	free_list(c);
++}
++
++/* -------- AP-05: config parser rejects overlapping ranges */
++static int write_cfg(const char *path, const char *body)
++{
++	FILE *f = fopen(path, "w");
++	if (!f) return -1;
++	if (fputs(body, f) == EOF) { fclose(f); return -1; }
++	return fclose(f);
++}
++
++static void test_ap05(void)
++{
++	static const char *olap =
++	    "addresspool ap_olap {\n"
++	    "  \"192.168.5.1\" - \"192.168.5.20\";\n"
++	    "  \"192.168.5.15\" - \"192.168.5.30\";\n"
++	    "};\n";
++	static const char *nolap =
++	    "addresspool ap_nolap {\n"
++	    "  \"192.168.6.1\" - \"192.168.6.20\";\n"
++	    "  \"192.168.7.1\" - \"192.168.7.20\";\n"
++	    "};\n";
++	int r1, r2;
++
++	printf("== AP-05 ==\n");
++
++	if (write_cfg("ap_olap.conf", olap) || write_cfg("ap_nolap.conf", nolap)) {
++		CHECK(0, "AP-05 could not write config files");
++		return;
++	}
++	r1 = rcf_read("ap_olap.conf", 0);
++	CHECK(r1 != 0, "AP-05 overlapping ranges rejected by config parser");
++	rcf_clean();
++
++	r2 = rcf_read("ap_nolap.conf", 0);
++	CHECK(r2 == 0, "AP-05 non-overlapping ranges still accepted");
++	rcf_clean();
++
++	unlink("ap_olap.conf");
++	unlink("ap_nolap.conf");
++
++	/* Every rcf_fix_addresspool rejection must release what it built so
++	 * far (the unlinked item, the pool being filled and the pools
++	 * already chained).  These are LeakSanitizer-gated in the ASan
++	 * lanes: a leak on any of these paths fails the test binary. */
++	{
++		static const struct {
++			const char *label, *cfg;
++		} bad[] = {
++		    { "overlap after a valid earlier pool",
++		      "addresspool ap_ok {\n"
++		      "  \"10.9.0.1\" - \"10.9.0.9\";\n"
++		      "};\n"
++		      "addresspool ap_bad {\n"
++		      "  \"10.9.1.1\" - \"10.9.1.9\";\n"
++		      "  \"10.9.2.1\" - \"10.9.2.9\";\n"
++		      "  \"10.9.2.5\" - \"10.9.2.20\";\n"
++		      "};\n" },
++		    { "reversed range",
++		      "addresspool ap_rev {\n"
++		      "  \"10.8.0.1\" - \"10.8.0.9\";\n"
++		      "  \"10.8.1.9\" - \"10.8.1.1\";\n"
++		      "};\n" },
++		    { "start/end family mismatch",
++		      "addresspool ap_fam {\n"
++		      "  \"10.7.0.1\" - \"10.7.0.9\";\n"
++		      "  \"10.7.1.1\" - \"2001:db8::9\";\n"
++		      "};\n" },
++		    { "unparsable address",
++		      "addresspool ap_junk {\n"
++		      "  \"10.6.0.1\" - \"10.6.0.9\";\n"
++		      "  \"not-an-address\" - \"10.6.1.9\";\n"
++		      "};\n" },
++		};
++		size_t i;
++		int rr;
++
++		for (i = 0; i < sizeof(bad) / sizeof(bad[0]); i++) {
++			if (write_cfg("ap_bad.conf", bad[i].cfg)) {
++				CHECK(0, "AP-05 could not write config file");
++				continue;
++			}
++			rr = rcf_read("ap_bad.conf", 0);
++			printf("   (reject: %s)\n", bad[i].label);
++			CHECK(rr != 0, "AP-05 invalid addresspool rejected");
++			rcf_clean();
++		}
++		unlink("ap_bad.conf");
++	}
++}
++
++int
++main(int argc, char **argv)
++{
++	struct sigaction sa;
++
++	(void)argc; (void)argv;
++
++	memset(&sa, 0, sizeof(sa));
++	sa.sa_handler = on_alarm;
++	sigemptyset(&sa.sa_mask);
++	sigaction(SIGALRM, &sa, NULL);
++
++	/* rcf_read() (AP-05) uses the rbuf scratch ring; initialize it like
++	 * sample/icketest do before parsing any config. */
++	if (rbuf_init(8, 80, 4, 160, 4))
++		return 1;
++
++	test_ap01();
++	test_ap03();
++	test_ap05();
++	test_ap04();
++	test_ap02();
++
++	printf("addresspool_test: %s (%d failures)\n",
++	    g_failures ? "FAIL" : "PASS", g_failures);
++	return g_failures ? 1 : 0;
++}
+diff --git a/lib/cfsetup.c b/lib/cfsetup.c
+index bef0fe8..087fd1f 100644
+--- a/lib/cfsetup.c
++++ b/lib/cfsetup.c
+@@ -3717,10 +3717,11 @@ rcf_fix_addresspool(struct rcf_addresspool **dst0)
+ 	rc_vchar_t	*end_str = 0;
+ 	int	start_af;
+ 	int	end_af;
+-	struct rcf_address_pool_item	*r;
++	struct rcf_address_pool_item	*r = NULL;
+ 
+ 	new_head = 0;
+ 	new_tail = &new_head;
++	pool = NULL;
+ 
+ 	for (n = cf_lists->cf_addresspool_head; n; n = n->nexts) {
+ 		pool = rc_calloc(1, sizeof(struct rcf_addresspool));
+@@ -3766,7 +3767,42 @@ rcf_fix_addresspool(struct rcf_addresspool **dst0)
+ 				}
+ 			}
+ 			r->af = start_af;
++			/* Reject a reversed (start > end) range explicitly rather
++			 * than silently producing an empty-but-confusing pool. */
++			if (memcmp(r->start, r->end,
++			    (start_af == AF_INET6) ? sizeof(struct in6_addr) :
++			    (start_af == AF_INET) ? sizeof(struct in_addr) : 0) > 0) {
++				plog(PLOG_CRITICAL, PLOGLOC, NULL,
++				     "addresspool range start is after end, line %d in %s\n",
++				     n->lineno, n->file);
++				goto err;
++			}
++			/* Reject overlapping same-family ranges within one
++			 * addresspool: every lease in a pool is checked only
++			 * against its own item, so two overlapping ranges in the
++			 * same allocation domain could otherwise mint a duplicate
++			 * address (AP-05). */
++			{
++				struct rcf_address_pool_item *o;
++				for (o = LIST_FIRST(&pool->pool_list); o;
++				     o = LIST_NEXT(o, link)) {
++					if (o->af != r->af)
++						continue;
++					if (memcmp(r->start, o->end,
++					    (r->af == AF_INET6) ? sizeof(struct in6_addr) :
++					    (r->af == AF_INET) ? sizeof(struct in_addr) : 0) <= 0 &&
++					    memcmp(o->start, r->end,
++					    (o->af == AF_INET6) ? sizeof(struct in6_addr) :
++					    (o->af == AF_INET) ? sizeof(struct in_addr) : 0) <= 0) {
++						plog(PLOG_CRITICAL, PLOGLOC, NULL,
++						     "addresspool ranges overlap, line %d in %s\n",
++						     n->lineno, n->file);
++						goto err;
++					}
++				}
++			}
+ 			LIST_INSERT_HEAD(&pool->pool_list, r, link);
++			r = NULL;	/* now owned by pool->pool_list */
+ 
+ 			rc_vfree(start_str);
+ 			rc_vfree(end_str);
+@@ -3775,16 +3811,27 @@ rcf_fix_addresspool(struct rcf_addresspool **dst0)
+ 
+ 		*new_tail = pool;
+ 		new_tail = &pool->next;
++		pool = NULL;	/* now owned by new_head */
+ 	}
+ 
+ 	*dst0 = new_head;
+ 	return 0;
+ 
+  err:
++	/* release everything built so far: the unlinked range item, the
++	 * pool being filled (its index and linked ranges) and every pool
++	 * already chained on new_head; *dst0 is left untouched. */
+ 	if (start_str)
+ 		rc_vfree(start_str);
+ 	if (end_str)
+ 		rc_vfree(end_str);
++	if (r)
++		rc_free(r);
++	if (pool) {
++		pool->next = NULL;
++		rcf_clean_addresspool_list(pool);
++	}
++	rcf_clean_addresspool_list(new_head);
+ 	return -1;
+ }
+ 
 diff --git a/lib/if_r2dp.c b/lib/if_r2dp.c
 new file mode 100644
 index 0000000..5141ebd
@@ -1419,6 +2993,226 @@ index 0000000..cd9cf2b
 +	puts("r2dptest: OK");
 +	return 0;
 +}
+diff --git a/lib/rc_net.c b/lib/rc_net.c
+index 78c6df0..971e6e1 100644
+--- a/lib/rc_net.c
++++ b/lib/rc_net.c
+@@ -58,6 +58,7 @@
+ #include <unistd.h>
+ #include <netdb.h>
+ #include <string.h>
++#include <ctype.h>
+ #include <errno.h>
+ #include <stdio.h>
+ 
+@@ -733,12 +734,15 @@ suitable_ifaddr6(const char *ifname, const struct sockaddr *ifaddr)
+ 
+ /*
+  * like getaddrinfo(), it return a addrlist structure.
+- * "flag" is defined either the following type which the caller wants:
+- *   RCT_ADDR_INET : expand the string to the internet address.
+- *   RCT_ADDR_FQDN : set the string without expanding even if the string
+- *                   is likely either an internet address or a macro string.
+- *   RCT_ADDR_MACRO: set the string without expanding and check the string
+- *                   is a macro string.
++ * "flag" selects the expected node type / expansion behavior:
++ *   RCT_ADDR_INET : expand the string to an internet address (default).
++ *   RCT_ADDR_MACRO: the string must be a macro name; it is stored as a
++ *                   RCT_ADDR_MACRO node without expanding.
++ *   RCT_ADDR_FQDN  : a non-numeric, non-macro hostname is stored as a
++ *                    RCT_ADDR_FQDN string node without expanding.
++ * A recognizable numeric address or macro name is canonicalized to
++ * RCT_ADDR_INET / RCT_ADDR_MACRO regardless of flag; only a hostname that
++ * cannot be parsed numerically becomes an RCT_ADDR_FQDN string node.
+  * if the flag set 0, then it interprets the flag as RCT_ADDR_INET.
+  */
+ int
+@@ -747,7 +751,7 @@ rcs_getaddrlist(const char *addrstr0, const char *portstr0, rc_type flag,
+ {
+ 	struct rc_addrlist *new_head = 0, *new = 0, **lastap, *p;
+ 	struct addrinfo hints, *ai = 0, *ap;
+-	char *addrstr = 0, *mp, *prefstr = 0, *bp;
++	char *addrstr = 0, *mp, *prefstr = 0;
+ 	int prefixlen = 0;
+ 	rc_vchar_t *vaddr = 0;
+ 	int nport;
+@@ -771,11 +775,20 @@ rcs_getaddrlist(const char *addrstr0, const char *portstr0, rc_type flag,
+ 		prefstr = mp + 1;
+ 	}
+ 	if (prefstr) {
+-		prefixlen = (int)strtol(prefstr, &bp, 10);
+-		if (*bp != '\0') {
++		long pl;
++		char *pend;
++
++		/* AS-01: the prefix must be a fully-consumed decimal non-
++		 * negative number within the widest family bound (IPv6 /128).
++		 * A negative, empty, overflowing, or >128 prefix is rejected
++		 * (do not let a wrapped/narrowed strtol produce garbage). */
++		pl = strtol(prefstr, &pend, 10);
++		if (pend == prefstr || *pend != '\0' ||
++		    pl < 0 || pl > 128) {
+ 			rc_free(addrstr);
+ 			return EAI_FAIL;
+ 		}
++		prefixlen = (int)pl;
+ 	}
+ 
+ 	/* extend the port string */
+@@ -801,7 +814,16 @@ rcs_getaddrlist(const char *addrstr0, const char *portstr0, rc_type flag,
+ 				return error;
+ 			for (p = *al0; p; p = p->next) {
+ 				in_port_t *prt;
++				int pfam = p->a.ipaddr ? p->a.ipaddr->sa_family : AF_UNSPEC;
+ 				p->port = nport;
++				/* AS-01: family-specific prefix bound on each expanded
++				 * macro result, mirroring the numeric path */
++				if (prefstr &&
++				    prefixlen > (pfam == AF_INET6 ? 128 : 32)) {
++					rcs_free_addrlist(*al0);
++					*al0 = 0;
++					return EAI_FAIL;
++				}
+ 				p->prefixlen = prefixlen;
+ 
+ 				prt = rcs_getsaport(p->a.ipaddr);
+@@ -818,8 +840,10 @@ rcs_getaddrlist(const char *addrstr0, const char *portstr0, rc_type flag,
+ 		case RCT_ADDR_FQDN:
+ 		case RCT_ADDR_MACRO:
+ 			/* just set the macro as is */
+-			if ((new = rc_calloc(1, sizeof(*new))) == NULL)
++			if ((new = rc_calloc(1, sizeof(*new))) == NULL) {
++				rc_vfree(vaddr);	/* AS-04 */
+ 				return EAI_MEMORY;
++			}
+ 			new->type = RCT_ADDR_MACRO;
+ 			new->port = nport;
+ 			new->prefixlen = prefixlen;
+@@ -832,8 +856,10 @@ rcs_getaddrlist(const char *addrstr0, const char *portstr0, rc_type flag,
+ 		rc_vfree(vaddr);
+ 
+ 	/* the caller expected the string is a macro */
+-	if (flag == RCT_ADDR_MACRO)
++	if (flag == RCT_ADDR_MACRO) {
++		rc_free(addrstr);	/* AS-04: addrstr is still owned here */
+ 		return EAI_NONAME;
++	}
+ 
+ 	/* skip it if the string is likely to the numeric ip address */
+ 	memset(&hints, 0, sizeof(hints));
+@@ -874,6 +900,7 @@ rcs_getaddrlist(const char *addrstr0, const char *portstr0, rc_type flag,
+ 
+ 	lastap = &new_head;
+ 	for (ap = ai; ap; ap = ap->ai_next) {
++		int fam = ap->ai_family;
+ 		if ((new = rc_calloc(1, sizeof(*new))) == NULL) {
+ 			rcs_free_addrlist(new_head);
+ 			freeaddrinfo(ai);
+@@ -882,14 +909,24 @@ rcs_getaddrlist(const char *addrstr0, const char *portstr0, rc_type flag,
+ 		new->type = RCT_ADDR_INET;
+ 		new->prefixlen = rcs_getsaaddrlen(ap->ai_addr) << 3;
+ 		if (new->prefixlen == 0) {
++			rc_free(new);	/* AS-04: free the unlinked node */
+ 			rcs_free_addrlist(new_head);
+ 			freeaddrinfo(ai);
+ 			return EAI_FAMILY;
+ 		}
+ 		new->port = ntohs(*rcs_getsaport(ap->ai_addr));
+-		if (prefstr)
++		if (prefstr) {
++			/* AS-01: enforce the family-specific prefix bound */
++			if (prefixlen > (fam == AF_INET6 ? 128 : 32)) {
++				rc_free(new);	/* AS-04 */
++				rcs_free_addrlist(new_head);
++				freeaddrinfo(ai);
++				return EAI_FAIL;
++			}
+ 			new->prefixlen = prefixlen;
++		}
+ 		if ((new->a.ipaddr = rcs_sadup(ap->ai_addr)) == NULL) {
++			rc_free(new);	/* AS-04 */
+ 			rcs_free_addrlist(new_head);
+ 			freeaddrinfo(ai);
+ 			return EAI_MEMORY;
+@@ -907,19 +944,34 @@ int
+ rcs_getport(const char *str)
+ {
+ 	int nport = 0;
++	long lport;
+ 	struct servent *ent;
+ 	char *bp;
+ 
+ 	if (str == 0)
+-		return RC_PORT_ANY;	/* XXX ??? */
++		return RC_PORT_ANY;	/* any port (wildcard sentinel 0) */
+ 	if (strcmp(str, "any") == 0) {
+ 		return RC_PORT_ANY;
+ 	} else if ((ent = getservbyname(str, NULL)) != NULL) {
+ 		return ntohs(ent->s_port);
+ 	}
+-	nport = (int)strtol(str, &bp, 10);
+-	if (*bp != '\0')
++	/* AS-02: require a consumed digit, no trailing text, and a valid
++	 * 16-bit port (0..65535; 0 is the RC_PORT_ANY wildcard).  Negative
++	 * or overflow values and an empty/underspecified string are invalid
++	 * (return -1, which the caller maps to EAI_SERVICE), so a macro path
++	 * cannot htons() a wrapped or out-of-range port. */
++	/* Range-check the long BEFORE narrowing: on LP64 a value such as
++	 * "4294967297" fits a long (no ERANGE) but (int) truncates it to 1,
++	 * which used to pass the 0..65535 check.  Plain decimal digits only
++	 * (strtol would also take leading blanks and a sign). */
++	if (!isdigit((unsigned char)str[0]))
++		return -1;
++	errno = 0;
++	lport = strtol(str, &bp, 10);
++	if (errno == ERANGE || bp == str || *bp != '\0' ||
++	    lport < 0 || lport > 65535)
+ 		return -1;
++	nport = (int)lport;
+ 
+ 	return nport;
+ }
+@@ -1172,6 +1224,28 @@ rcs_addrlist_cmp(struct rc_addrlist *a1, struct rc_addrlist *a2)
+ 	return 0;			/* all addrs match */
+ }
+ 
++/*
++ * Is prefixlen a valid prefix for the family of sa?  0..32 for AF_INET,
++ * 0..128 for AF_INET6 (0 is "the family maximum" or IP_ANY in selector
++ * terms); anything else, a negative value or an unknown/NULL address is
++ * rejected.  Callers must check BEFORE narrowing to a uint8_t field.
++ * Returns 1 if valid, 0 if not.
++ */
++int
++rcs_prefixlen_ok(const struct sockaddr *sa, int prefixlen)
++{
++	if (sa == NULL || prefixlen < 0)
++		return 0;
++	switch (sa->sa_family) {
++	case AF_INET:
++		return prefixlen <= 32;
++	case AF_INET6:
++		return prefixlen <= 128;
++	default:
++		return 0;
++	}
++}
++
+ /*
+  * convert a prefix length to a netmask for IPv4
+  */
+diff --git a/lib/rc_net.h b/lib/rc_net.h
+index 3a29e55..431ed30 100644
+--- a/lib/rc_net.h
++++ b/lib/rc_net.h
+@@ -53,6 +53,7 @@ extern int rcs_cmpsa (const struct sockaddr *, const struct sockaddr *);
+ extern int rcs_addrlist_cmp(struct rc_addrlist *, struct rc_addrlist *);
+ extern void rcs_in_prefixlen2mask(uint32_t *, int len);
+ extern void rcs_in6_prefixlen2mask(struct in6_addr *, int len);
++extern int rcs_prefixlen_ok(const struct sockaddr *, int);
+ 
+ #ifdef HAVE_SA_LEN
+ #define SA_LEN(sa) ((sa)->sa_len)
 diff --git a/spmd/configure.ac b/spmd/configure.ac
 index 957af58..ab8e8a4 100644
 --- a/spmd/configure.ac
@@ -1448,3 +3242,128 @@ index 957af58..ab8e8a4 100644
  AC_CHECK_HEADER(openssl/evp.h)
  
  RC_CHECK_MAKE
+diff --git a/spmd/spmd_pfkey.c b/spmd/spmd_pfkey.c
+index 8d34965..6b467ce 100644
+--- a/spmd/spmd_pfkey.c
++++ b/spmd/spmd_pfkey.c
+@@ -584,7 +584,10 @@ spmd_nonfqdn_sp_add(struct rcf_selector *sl)
+ 	al = sl->src; /* do we need to care multiple entries? - NO, but FQDN/MACRO OK*/
+ 	switch (al->type) {
+ 	case RCT_ADDR_MACRO:
+-		if (rcs_is_addr_any(al) || rcs_is_addr_rw(al)) {
++		if ((rcs_is_addr_any(al) || rcs_is_addr_rw(al)) &&
++		    sl->dst->type == RCT_ADDR_INET && sl->dst->a.ipaddr) {
++			/* the macro takes its family from the numeric dst
++			 * (a MACRO dst has no a.ipaddr: a.vstr shares it) */
+ 			af = sl->dst->a.ipaddr->sa_family;
+ 		} else {
+ 			SPMD_PLOG(SPMD_L_INTERR,
+@@ -598,6 +601,13 @@ spmd_nonfqdn_sp_add(struct rcf_selector *sl)
+ 			if (af==ipal_tmp->a.ipaddr->sa_family)
+ 				break;
+ 		}
++		if (ipal_tmp == NULL) {
++			SPMD_PLOG(SPMD_L_INTERR,
++				"macro %.*s has no address of the selector family (selector=%.*s)",
++				(int)al->a.vstr->l, al->a.vstr->s,
++				(int)sl->sl_index->l, sl->sl_index->s);
++			goto err;
++		}
+ 		/* Set the port */
+ 		switch (af) {
+ 		case AF_INET:
+@@ -633,24 +643,44 @@ spmd_nonfqdn_sp_add(struct rcf_selector *sl)
+ 		goto err;
+ 		break; /* never reach */
+ 	}
+-	rc->pref_src = sl->src->prefixlen;
++	/* AS-01: a macro/numeric src carries its parsed prefix; reject one
++	 * outside the resolved source address family (e.g. an IPv4 src with
++	 * a /64 prefix) BEFORE narrowing it into the uint8_t pref_src. */
++	if (!rcs_prefixlen_ok(rc->sp_src, sl->src->prefixlen)) {
++		SPMD_PLOG(SPMD_L_INTERR,
++			"prefixlen %d invalid for the source address family (selector=%.*s)",
++			sl->src->prefixlen, (int)sl->sl_index->l, sl->sl_index->s);
++		goto err;
++	}
++	rc->pref_src = (uint8_t)sl->src->prefixlen;
+ 
+ 	al = sl->dst; /* do we need to care multiple entries? - ditto */
+ 	switch (al->type) {
+ 	case RCT_ADDR_MACRO:
+-		if (rcs_is_addr_any(al) || rcs_is_addr_rw(al)) {
+-			af = sl->src->a.ipaddr->sa_family;
++		/* the source was resolved above (rc->sp_src): take the
++		 * family from it, since a MACRO src has no a.ipaddr */
++		if ((rcs_is_addr_any(al) || rcs_is_addr_rw(al)) &&
++		    rc->sp_src != NULL) {
++			af = rc->sp_src->sa_family;
+ 		} else {
+ 			SPMD_PLOG(SPMD_L_INTERR,
+ 				"macro %.*s not supported, check your configuration file (selector=%.*s)",
+ 				(int)al->a.vstr->l, al->a.vstr->s,
+ 				(int)sl->sl_index->l, sl->sl_index->s);
++			goto err;
+ 		}
+ 		rcs_getaddrlistbymacro(al->a.vstr, &ipal);
+ 		for (ipal_tmp=ipal;ipal_tmp;ipal_tmp=ipal_tmp->next) {
+ 			if (af==ipal_tmp->a.ipaddr->sa_family)
+ 				break;
+ 		}
++		if (ipal_tmp == NULL) {
++			SPMD_PLOG(SPMD_L_INTERR,
++				"macro %.*s has no address of the selector family (selector=%.*s)",
++				(int)al->a.vstr->l, al->a.vstr->s,
++				(int)sl->sl_index->l, sl->sl_index->s);
++			goto err;
++		}
+ 		/* Set the port */
+ 		switch (af) {
+ 		case AF_INET:
+@@ -686,7 +716,15 @@ spmd_nonfqdn_sp_add(struct rcf_selector *sl)
+ 		goto err;
+ 		break; /* never reach */
+ 	}
+-	rc->pref_dst = sl->dst->prefixlen;
++	/* AS-01: the same family bound for the destination prefix (a MACRO
++	 * dst such as IP_ANY/IP_RW resolves its family from the source) */
++	if (!rcs_prefixlen_ok(rc->sp_dst, sl->dst->prefixlen)) {
++		SPMD_PLOG(SPMD_L_INTERR,
++			"prefixlen %d invalid for the destination address family (selector=%.*s)",
++			sl->dst->prefixlen, (int)sl->sl_index->l, sl->sl_index->s);
++		goto err;
++	}
++	rc->pref_dst = (uint8_t)sl->dst->prefixlen;
+ 
+ 	if (set_ul_proto(sl, rc)<0) {
+ 		SPMD_PLOG(SPMD_L_INTERR, "Can't set upper layer protocol, check your configuration(selector=%.*s)",
+@@ -732,6 +770,8 @@ spmd_nonfqdn_sp_add(struct rcf_selector *sl)
+ 
+ 	return 0;
+ err:
++	if (ipal)
++		rcs_free_addrlist(ipal);	/* a macro list not yet consumed */
+ 	spmd_free_rcpfk_msg(rc);
+ 	return -1;
+ }
+@@ -1426,10 +1466,18 @@ spmd_migrate(struct rcf_selector *sl, struct rcpfk_msg *rc, int urgent)
+ 		ret = -1;
+ 		goto fin;
+ 	}
++	if (!rcs_prefixlen_ok(sl->src->a.ipaddr, sl->src->prefixlen) ||
++	    !rcs_prefixlen_ok(sl->dst->a.ipaddr, sl->dst->prefixlen)) {
++		SPMD_PLOG(SPMD_L_INTERR,
++			"selector prefix invalid for its address family (sl_index=%.*s)",
++			(int)sl->sl_index->l, sl->sl_index->s);
++		ret = -1;
++		goto fin;
++	}
+ 	rc->sp_src = rcs_sadup(sl->src->a.ipaddr);
+-	rc->pref_src = sl->src->prefixlen;
++	rc->pref_src = (uint8_t)sl->src->prefixlen;
+ 	rc->sp_dst = rcs_sadup(sl->dst->a.ipaddr);
+-	rc->pref_dst = sl->dst->prefixlen;
++	rc->pref_dst = (uint8_t)sl->dst->prefixlen;
+ 
+ 	if (urgent) {
+ 		ret = rcpfk_send_migrate(rc);
