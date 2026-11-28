@@ -12,8 +12,9 @@
 // Behavior (2026-11-07, §8): inbound/outbound NON-ESP frames (IKE UDP/500,
 // ARP, plaintext) are NOT dropped — they forward clear (IPv4 routes by dst,
 // non-IP ARP is forced inner/outer via next_hop_preserve ids 2/3).  UDP/4500
-// is demuxed on the RFC 3948 zero marker (non-ESP keepalive/IKE forwarded
-// clear; a non-zero SPI is ESP-in-UDP).  SAD is exact (ipv4.dst_addr, spi);
+// is demuxed per RFC 3948: a 1-byte NAT-keepalive (classified by UDP length)
+// and the 4-byte zero non-ESP marker (IKE) are forwarded clear; a non-zero
+// SPI is ESP-in-UDP.  SAD is exact (ipv4.dst_addr, spi);
 // SPD is a WILDCARD (ternary) table on (src_addr, dst_addr, protocol) with
 // prefix/ANY selectors + per-rule priority — SAD's exact key is correct;
 // the remaining scoped limits are the inbound miss action `drop` (NOT the
@@ -25,9 +26,7 @@
 // rte_swx_ctl_* table entries + rte_swx_ipsec_sa_add), mapping fwd_dp_ops:
 // sa_add/sp_add/sa_del/sp_del/start/stop (see fwd/dp.h).
 //
-// Compile:  contrib/p4c/regen-spec.sh (pinned p4c-dpdk --arch pna; see
-//           p4/r2dp.out.provenance).  Do not hand-edit r2dp.out.
-//           Underneath: p4c-dpdk --arch pna r2dp.p4 -o r2dp.out (NOT `p4c --target dpdk`:
+// Compile:  p4c-dpdk --arch pna r2dp.p4 -o r2dp.out   (NOT `p4c --target dpdk`:
 // the p4c driver only registers dpdk-psa; use the standalone build/backends/
 // dpdk/p4c-dpdk binary, p4c-dpdk itself picks arch pna|psa).
 #include <core.p4>
@@ -84,9 +83,9 @@ header ipv4_t {
 #define IP_PROTOCOL_UDP 0x11
 
 // ESP-in-UDP (NAT-T, RFC 3948): the outer UDP header carries ESP on UDP/4500.
-// A UDP/4500 datagram that is NOT ESP-in-UDP (an IKE message or a NAT-T
-// keepalive) begins with a 32-bit zero "non-ESP marker" where the ESP SPI
-// would be.  We parse the candidate SPI via lookahead and treat a zero
+// A UDP/4500 IKE message begins with a 32-bit zero "non-ESP marker" where
+// the ESP SPI would be; a NAT-keepalive is a single 0xFF byte and is told
+// apart by the UDP length before any lookahead (parser state nat_len).  We parse the candidate SPI via lookahead and treat a zero
 // marker as non-ESP (forwarded clear); a non-zero SPI is ESP-in-UDP.
 header udp_t {
     bit<16> src_port;
@@ -117,6 +116,10 @@ struct metadata_t {
     bit<32> bypass;    /* 1 = forward clear (IKE/plaintext), not IPSEC */
     bit<32> nat_marker;/* UDP/4500 first-4: 0 = non-ESP, else ESP SPI */
     bit<32> is_esp;    /* 1 = this frame carries ESP (direct or UDP/4500) */
+    bit<32> l4_unparsed;/* 1 = IHL != 5 or a non-first fragment: the bytes
+                         * after the 20-byte IPv4 header are NOT an L4
+                         * header, so no UDP/ESP field was read (P9) */
+    bit<32> ip_malformed;/* 1 = IPv4 IHL < 5 (P9) */
 }
 
 // ------------------------------------------------------------------ extern
@@ -137,6 +140,8 @@ parser MainParserImpl(packet_in pkt, out headers_t hdrs, inout metadata_t meta,
         meta.bypass = 0;
         meta.nat_marker = 0;
         meta.is_esp = 0;
+        meta.l4_unparsed = 0;
+        meta.ip_malformed = 0;
         from_ipsec = ipsec.from_ipsec(status);
         transition select(from_ipsec) {
             true   : parse_ipv4;       /* post-decrypt inner packet */
@@ -158,8 +163,40 @@ parser MainParserImpl(packet_in pkt, out headers_t hdrs, inout metadata_t meta,
         transition accept;   /* forwarded clear; never offered to the SAD */
     }
 
+    /* P9: only a basic 20-byte IPv4 header (IHL 5) that is not a non-first
+     * fragment has its L4 header right after it.  Anything else is NOT
+     * parsed further: the options / fragment payload stay in the packet
+     * payload untouched, meta.l4_unparsed records it, and the control
+     * block decides explicitly (inbound ESP: dropped; UDP: clear path).
+     * Never read option or fragment bytes as an SPI or a port. */
     state parse_ipv4 {
         pkt.extract(hdrs.ipv4);
+        transition select(hdrs.ipv4.ihl) {
+            5        : parse_ipv4_frag;
+            0 &&& 0xc: ip_malformed;   /* IHL 0..3 */
+            4        : ip_malformed;
+            default  : l4_unparsed;    /* IHL 6..15: options */
+        }
+    }
+
+    state ip_malformed {
+        meta.ip_malformed = 1;
+        transition accept;
+    }
+
+    state parse_ipv4_frag {
+        transition select(hdrs.ipv4.fragment_offset) {
+            0       : parse_l4;
+            default : l4_unparsed;
+        }
+    }
+
+    state l4_unparsed {
+        meta.l4_unparsed = 1;
+        transition accept;
+    }
+
+    state parse_l4 {
         transition select(hdrs.ipv4.protocol) {
             IP_PROTOCOL_ESP : set_esp;
             IP_PROTOCOL_UDP : parse_udp;
@@ -170,8 +207,22 @@ parser MainParserImpl(packet_in pkt, out headers_t hdrs, inout metadata_t meta,
     state parse_udp {
         pkt.extract(hdrs.udp);
         transition select(hdrs.udp.dst_port) {
-            UDP_DST_ESP : nat_demux;   /* ESP-in-UDP vs non-ESP marker */
+            UDP_DST_ESP : nat_len;     /* ESP-in-UDP vs non-ESP forms */
             default     : accept;      /* IKE (500) / plaintext UDP */
+        }
+    }
+
+    /* RFC 3948 s2.3: a NAT-keepalive is a UDP/4500 datagram with a single
+     * 0xFF payload byte (UDP length 9).  It is neither the 4-byte zero
+     * non-ESP marker nor an SPI, and a 4-byte lookahead on it would read
+     * frame padding, so it is classified by length before any lookahead
+     * and forwarded clear like the zero-marker form (P9).  Any datagram
+     * too short to hold an ESP header (SPI + sequence) is likewise not
+     * ESP. */
+    state nat_len {
+        transition select(hdrs.udp.length) {
+            0 &&& 0xfff0 : accept;     /* UDP length < 16: never ESP */
+            default      : nat_demux;
         }
     }
 
@@ -329,7 +380,12 @@ control MainControlImpl(inout headers_t hdrs, inout metadata_t meta,
     }
 
     apply {
-        if (inbound(meta)) {
+        /* Classified in the parser: p4c-dpdk v1.2.5.19 lowers an
+         * `ihl < 5` test here to an unconditional drop of every IPv4
+         * frame, so do not move this comparison into the control. */
+        if (meta.ip_malformed == 1) {
+            drop_packet();                 /* malformed IPv4 (P9) */
+        } else if (inbound(meta)) {
             ipsec_status status;
 
             if (!ipsec.from_ipsec(status)) {
@@ -338,7 +394,18 @@ control MainControlImpl(inout headers_t hdrs, inout metadata_t meta,
                 // dropped: IPv4 routes by destination IP (the routing LPM,
                 // not 10/8 in general, decides the leg); non-IP (ARP) is
                 // forced inner via next_hop id 2.
-                if (hdrs.ipv4.isValid() && hdrs.esp.isValid()) {
+                if (hdrs.ipv4.isValid() && meta.l4_unparsed == 1 &&
+                    hdrs.ipv4.protocol == IP_PROTOCOL_ESP) {
+                    /* P9: ESP with IPv4 options, or a non-first fragment:
+                     * the SPI is not at IP+20 and the extern assumes a
+                     * 20-byte outer header.  Refuse it rather than look
+                     * up option/fragment bytes as an SPI (no reassembly
+                     * here).  UDP in the same forms is never demuxed as
+                     * NAT-T (no port is read); it takes the clear path
+                     * below, so IP-fragmented IKE still passes and the
+                     * fail-closed inbound SPD still applies. */
+                    drop_packet();
+                } else if (hdrs.ipv4.isValid() && hdrs.esp.isValid()) {
                     inbound_table.apply();
                     if (meta.bypass == 1) {
                         routing_table.apply();

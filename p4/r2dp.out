@@ -1,4 +1,6 @@
 
+
+
 struct ethernet_t {
 	bit<48> dst_addr
 	bit<48> src_addr
@@ -89,18 +91,27 @@ struct metadata_t {
 	bit<32> local_metadata_bypass
 	bit<32> local_metadata_nat_marker
 	bit<32> local_metadata_is_esp
+	bit<32> local_metadata_l4_unparsed
+	bit<32> local_metadata_ip_malformed
 	bit<32> pna_main_output_metadata_output_port
 	bit<32> MainControlImpl_inbound_table_ipv4_dst_addr
 	bit<32> MainControlImpl_inbound_table_esp_spi
+	bit<8> MainParserT_parser_tmp
+	bit<8> MainParserT_parser_tmp_0
+	bit<16> MainParserT_parser_tmp_1
+	bit<16> MainParserT_parser_tmp_2
+	bit<8> MainParserT_parser_tmp_3
 	bit<8> MainParserT_parser_from_ipsec
 	bit<32> MainParserT_parser_status
-	bit<8> MainParserT_parser_tmp_0
+	bit<8> MainParserT_parser_tmp_6
 	bit<32> MainControlT_status
 	bit<32> MainControlT_status_0
 	bit<8> MainControlT_tmp
 	bit<8> MainControlT_tmp_0
 	bit<32> ipsec_port_inbound
 	bit<32> ipsec_port_outbound
+	bit<8> tmpMask
+	bit<16> tmpMask_0
 	bit<32> ipsec_port_inbound_0
 	bit<32> ipsec_port_outbound_0
 	bit<32> ipsec_port_inbound_1
@@ -281,6 +292,8 @@ apply {
 	mov m.local_metadata_bypass 0x0
 	mov m.local_metadata_nat_marker 0x0
 	mov m.local_metadata_is_esp 0x0
+	mov m.local_metadata_l4_unparsed 0x0
+	mov m.local_metadata_ip_malformed 0x0
 	mov m.MainParserT_parser_status 0x0
 	regrd m.ipsec_port_inbound ipsec_port_in_inbound 0x0
 	regrd m.ipsec_port_outbound ipsec_port_in_outbound 0x0
@@ -290,46 +303,78 @@ apply {
 	jmp LABEL_END
 	LABEL_TRUE :	mov m.MainParserT_parser_from_ipsec 0x1
 	LABEL_END :	jmpneq LABEL_FALSE m.MainParserT_parser_from_ipsec 0x1
-	mov m.MainParserT_parser_tmp_0 0x1
+	mov m.MainParserT_parser_tmp_6 0x1
 	jmp LABEL_END_0
-	LABEL_FALSE :	mov m.MainParserT_parser_tmp_0 0x0
-	LABEL_END_0 :	jmpeq MAINPARSERIMPL_PARSE_IPV4 m.MainParserT_parser_tmp_0 0x1
+	LABEL_FALSE :	mov m.MainParserT_parser_tmp_6 0x0
+	LABEL_END_0 :	jmpeq MAINPARSERIMPL_PARSE_IPV4 m.MainParserT_parser_tmp_6 0x1
 	extract h.ethernet
 	jmpeq MAINPARSERIMPL_PARSE_IPV4 h.ethernet.ether_type 0x800
 	jmpeq MAINPARSERIMPL_PARSE_ARP h.ethernet.ether_type 0x806
 	jmp MAINPARSERIMPL_ACCEPT
 	MAINPARSERIMPL_PARSE_IPV4 :	extract h.ipv4
-	jmpeq MAINPARSERIMPL_SET_ESP h.ipv4.protocol 0x32
+	mov m.MainParserT_parser_tmp h.ipv4.version_ihl
+	and m.MainParserT_parser_tmp 0xF
+	mov m.MainParserT_parser_tmp_0 m.MainParserT_parser_tmp
+	and m.MainParserT_parser_tmp_0 0xF
+	mov m.MainParserT_parser_tmp_3 m.MainParserT_parser_tmp_0
+	jmpeq MAINPARSERIMPL_PARSE_IPV4_FRAG m.MainParserT_parser_tmp_3 0x5
+	mov m.tmpMask m.MainParserT_parser_tmp_3
+	and m.tmpMask 0xC
+	jmpeq MAINPARSERIMPL_IP_MALFORMED m.tmpMask 0x0
+	jmpeq MAINPARSERIMPL_IP_MALFORMED m.MainParserT_parser_tmp_3 0x4
+	jmp MAINPARSERIMPL_L4_UNPARSED
+	MAINPARSERIMPL_PARSE_IPV4_FRAG :	mov m.MainParserT_parser_tmp_1 h.ipv4.flags_fragment_offset
+	and m.MainParserT_parser_tmp_1 0x1FFF
+	mov m.MainParserT_parser_tmp_2 m.MainParserT_parser_tmp_1
+	and m.MainParserT_parser_tmp_2 0x1FFF
+	jmpeq MAINPARSERIMPL_PARSE_L4 m.MainParserT_parser_tmp_2 0x0
+	jmp MAINPARSERIMPL_L4_UNPARSED
+	MAINPARSERIMPL_PARSE_L4 :	jmpeq MAINPARSERIMPL_SET_ESP h.ipv4.protocol 0x32
 	jmpeq MAINPARSERIMPL_PARSE_UDP h.ipv4.protocol 0x11
 	jmp MAINPARSERIMPL_ACCEPT
 	MAINPARSERIMPL_PARSE_UDP :	extract h.udp
-	jmpeq MAINPARSERIMPL_NAT_DEMUX h.udp.dst_port 0x1194
+	jmpeq MAINPARSERIMPL_NAT_LEN h.udp.dst_port 0x1194
 	jmp MAINPARSERIMPL_ACCEPT
-	MAINPARSERIMPL_NAT_DEMUX :	lookahead h.MainParserT_parser_lookahead_0
+	MAINPARSERIMPL_NAT_LEN :	mov m.tmpMask_0 h.udp.length
+	and m.tmpMask_0 0xFFF0
+	jmpeq MAINPARSERIMPL_ACCEPT m.tmpMask_0 0x0
+	lookahead h.MainParserT_parser_lookahead_0
 	mov m.local_metadata_nat_marker h.MainParserT_parser_lookahead_0.f
 	jmpeq MAINPARSERIMPL_ACCEPT m.local_metadata_nat_marker 0x0
 	MAINPARSERIMPL_SET_ESP :	mov m.local_metadata_is_esp 0x1
 	extract h.esp
 	jmp MAINPARSERIMPL_ACCEPT
+	MAINPARSERIMPL_L4_UNPARSED :	mov m.local_metadata_l4_unparsed 0x1
+	jmp MAINPARSERIMPL_ACCEPT
+	MAINPARSERIMPL_IP_MALFORMED :	mov m.local_metadata_ip_malformed 0x1
+	jmp MAINPARSERIMPL_ACCEPT
 	MAINPARSERIMPL_PARSE_ARP :	extract h.arp
-	MAINPARSERIMPL_ACCEPT :	jmpneq LABEL_FALSE_0 m.pna_main_input_metadata_direction 0x0
+	MAINPARSERIMPL_ACCEPT :	jmpneq LABEL_FALSE_0 m.local_metadata_ip_malformed 0x1
+	drop
+	jmp LABEL_END_1
+	LABEL_FALSE_0 :	jmpneq LABEL_FALSE_1 m.pna_main_input_metadata_direction 0x0
 	mov m.MainControlT_status 0x0
 	regrd m.ipsec_port_inbound_0 ipsec_port_in_inbound 0x0
 	regrd m.ipsec_port_outbound_0 ipsec_port_in_outbound 0x0
 	mov m.MainControlT_tmp 0x0
-	jmpeq LABEL_TRUE_2 m.pna_main_input_metadata_input_port m.ipsec_port_inbound_0
-	jmpeq LABEL_TRUE_2 m.pna_main_input_metadata_input_port m.ipsec_port_outbound_0
-	jmp LABEL_END_2
-	LABEL_TRUE_2 :	mov m.MainControlT_tmp 0x1
-	LABEL_END_2 :	jmpneq LABEL_FALSE_1 m.MainControlT_tmp 0x1
-	jmpneq LABEL_FALSE_2 m.MainControlT_status 0x0
+	jmpeq LABEL_TRUE_3 m.pna_main_input_metadata_input_port m.ipsec_port_inbound_0
+	jmpeq LABEL_TRUE_3 m.pna_main_input_metadata_input_port m.ipsec_port_outbound_0
+	jmp LABEL_END_3
+	LABEL_TRUE_3 :	mov m.MainControlT_tmp 0x1
+	LABEL_END_3 :	jmpneq LABEL_FALSE_2 m.MainControlT_tmp 0x1
+	jmpneq LABEL_FALSE_3 m.MainControlT_status 0x0
 	table routing_table
 	table next_hop_table
 	jmp LABEL_END_1
-	LABEL_FALSE_2 :	drop
+	LABEL_FALSE_3 :	drop
 	jmp LABEL_END_1
-	LABEL_FALSE_1 :	jmpnv LABEL_FALSE_3 h.ipv4
-	jmpnv LABEL_FALSE_3 h.esp
+	LABEL_FALSE_2 :	jmpnv LABEL_FALSE_4 h.ipv4
+	jmpneq LABEL_FALSE_4 m.local_metadata_l4_unparsed 0x1
+	jmpneq LABEL_FALSE_4 h.ipv4.protocol 0x32
+	drop
+	jmp LABEL_END_1
+	LABEL_FALSE_4 :	jmpnv LABEL_FALSE_5 h.ipv4
+	jmpnv LABEL_FALSE_5 h.esp
 	mov m.MainControlImpl_inbound_table_ipv4_dst_addr h.ipv4.dst_addr
 	mov m.MainControlImpl_inbound_table_esp_spi h.esp.spi
 	table inbound_table
@@ -338,46 +383,46 @@ apply {
 	table next_hop_table
 	jmp LABEL_END_1
 	jmp LABEL_END_1
-	LABEL_FALSE_3 :	jmpnv LABEL_FALSE_5 h.ipv4
+	LABEL_FALSE_5 :	jmpnv LABEL_FALSE_7 h.ipv4
 	table inbound_spd_table
 	jmpneq LABEL_END_1 m.local_metadata_bypass 0x1
 	table routing_table
 	table next_hop_table
 	jmp LABEL_END_1
 	jmp LABEL_END_1
-	LABEL_FALSE_5 :	mov m.local_metadata_next_hop_id 0x2
+	LABEL_FALSE_7 :	mov m.local_metadata_next_hop_id 0x2
 	table next_hop_table
 	jmp LABEL_END_1
-	LABEL_FALSE_0 :	mov m.MainControlT_status_0 0x0
+	LABEL_FALSE_1 :	mov m.MainControlT_status_0 0x0
 	regrd m.ipsec_port_inbound_1 ipsec_port_in_inbound 0x0
 	regrd m.ipsec_port_outbound_1 ipsec_port_in_outbound 0x0
 	mov m.MainControlT_tmp_0 0x0
-	jmpeq LABEL_TRUE_9 m.pna_main_input_metadata_input_port m.ipsec_port_inbound_1
-	jmpeq LABEL_TRUE_9 m.pna_main_input_metadata_input_port m.ipsec_port_outbound_1
-	jmp LABEL_END_9
-	LABEL_TRUE_9 :	mov m.MainControlT_tmp_0 0x1
-	LABEL_END_9 :	jmpneq LABEL_FALSE_7 m.MainControlT_tmp_0 0x1
-	jmpneq LABEL_FALSE_8 m.MainControlT_status_0 0x0
+	jmpeq LABEL_TRUE_11 m.pna_main_input_metadata_input_port m.ipsec_port_inbound_1
+	jmpeq LABEL_TRUE_11 m.pna_main_input_metadata_input_port m.ipsec_port_outbound_1
+	jmp LABEL_END_11
+	LABEL_TRUE_11 :	mov m.MainControlT_tmp_0 0x1
+	LABEL_END_11 :	jmpneq LABEL_FALSE_9 m.MainControlT_tmp_0 0x1
+	jmpneq LABEL_FALSE_10 m.MainControlT_status_0 0x0
 	table routing_table
 	table next_hop_table
 	jmp LABEL_END_1
-	LABEL_FALSE_8 :	drop
+	LABEL_FALSE_10 :	drop
 	jmp LABEL_END_1
-	LABEL_FALSE_7 :	jmpnv LABEL_FALSE_9 h.ipv4
+	LABEL_FALSE_9 :	jmpnv LABEL_FALSE_11 h.ipv4
 	table outbound_table
 	jmpneq LABEL_END_1 m.local_metadata_bypass 0x1
 	table routing_table
 	table next_hop_table
 	jmp LABEL_END_1
 	jmp LABEL_END_1
-	LABEL_FALSE_9 :	mov m.local_metadata_next_hop_id 0x3
+	LABEL_FALSE_11 :	mov m.local_metadata_next_hop_id 0x3
 	table next_hop_table
-	LABEL_END_1 :	jmpnv LABEL_END_14 h.ipsec_hdr
-	jmpneq LABEL_FALSE_12 m.pna_main_input_metadata_direction 0x0
+	LABEL_END_1 :	jmpnv LABEL_END_16 h.ipsec_hdr
+	jmpneq LABEL_FALSE_14 m.pna_main_input_metadata_direction 0x0
 	regrd m.pna_main_output_metadata_output_port ipsec_port_out_inbound 0x0
-	jmp LABEL_END_14
-	LABEL_FALSE_12 :	regrd m.pna_main_output_metadata_output_port ipsec_port_out_outbound 0x0
-	LABEL_END_14 :	emit h.ipsec_hdr
+	jmp LABEL_END_16
+	LABEL_FALSE_14 :	regrd m.pna_main_output_metadata_output_port ipsec_port_out_outbound 0x0
+	LABEL_END_16 :	emit h.ipsec_hdr
 	emit h.ethernet
 	emit h.arp
 	emit h.ipv4
