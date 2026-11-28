@@ -55,11 +55,25 @@ index 1170e61..6887c23 100644
  
    ESP AES-GCM (RFC 4106 ICV16), XFRM backend:
  
+diff --git a/iked/config.h.in b/iked/config.h.in
+index 1b746af..ceb683a 100644
+--- a/iked/config.h.in
++++ b/iked/config.h.in
+@@ -213,6 +213,9 @@
+ /* define to emit child KEYMAT sha256 debug hashes */
+ #undef WITH_KEYMAT_ORACLE
+ 
++/* define when the KM backend is r2dp */
++#undef WITH_KM_R2DP
++
+ /* define to use OpenSSL ENGINE */
+ #undef WITH_OPENSSL_ENGINE
+ 
 diff --git a/iked/configure.ac b/iked/configure.ac
-index d783361..f96f6d2 100644
+index d783361..d71c620 100644
 --- a/iked/configure.ac
 +++ b/iked/configure.ac
-@@ -432,5 +432,22 @@ esac
+@@ -432,5 +432,23 @@ esac
  LDFLAGS="-L$RACOONLIBDIR $LDFLAGS"
  LIBS="-lracoon $LIBS"
  
@@ -78,10 +92,33 @@ index d783361..f96f6d2 100644
 +		[AC_MSG_ERROR([libr2dp not found; pass --with-r2dp=PREFIX])])
 +	r2dp_libdir=`$PKG_CONFIG --variable=libdir r2dp`
 +	LIBS="$LIBS $R2DP_LIBS${r2dp_libdir:+ -Wl,-rpath,$r2dp_libdir}"
++	AC_DEFINE(WITH_KM_R2DP, 1, [define when the KM backend is r2dp])
 +fi
 +
  AC_CONFIG_FILES([Makefile iked.8])
  AC_OUTPUT
+diff --git a/iked/ike_conf.c b/iked/ike_conf.c
+index d4d30dc..73e333c 100644
+--- a/iked/ike_conf.c
++++ b/iked/ike_conf.c
+@@ -6037,6 +6037,17 @@ ike_conf_check_ikev2(struct rcf_remote *rmconf, int *err, int *warn,
+ 		rm_index = strdup(rc_vmem2str(rmconf->rm_index));
+ 
+ 	kmp = rmconf->ikev2;
++#ifdef WITH_KM_R2DP
++	/* The r2dp forwarder has no ESP-in-UDP/TCP pinning for an RFC 9329
++	 * IKE-over-TCP SA (ikev2_sadb_natt_tcp_pin needs the kernel NAT-T
++	 * state); refuse at load instead of failing every child at install. */
++	if (kmp && kmp->tcp_encap == RCT_BOOL_ON) {
++		++*err;
++		plog(PLOG_INTERR, PLOGLOC, 0,
++		     "remote %s ikev2 tcp_encap on is not supported with the "
++		     "r2dp KM backend\n", rm_index);
++	}
++#endif
+ 	if (is_default_clause) {
+ 		if (!kmp)
+ 			goto done;
 diff --git a/lib/Makefile.am b/lib/Makefile.am
 index 147b892..6cb577c 100644
 --- a/lib/Makefile.am
