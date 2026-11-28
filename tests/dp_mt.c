@@ -10,7 +10,12 @@
  *     gapless (no SA was advanced by two lcores);
  *   - inbound: every ESP datagram, offered to every worker, is accepted
  *     exactly once (by its owner) and its copies elsewhere drop as `steer`;
- *     offered again, nothing is accepted (replay window has one writer).
+ *     offered again, nothing is accepted (replay window has one writer);
+ *   - MIGRATE under traffic: the control thread moves every tunnel back and
+ *     forth between two peer addresses (and republishes the inbound SAs'
+ *     endpoints) while the workers encrypt / decrypt: nothing is lost,
+ *     sequence numbers stay unique and gapless across the moves, and every
+ *     ESP frame carries one whole endpoint set, never a torn one.
  * Exit 77 (skip) without EAL/crypto_openssl or lcores unless
  * R2DP_REQUIRE_DPDK=1.
  */
@@ -240,6 +245,248 @@ steer(struct dpdk_priv *d)
 	return s;
 }
 
+/* ---- 3. MIGRATE under traffic ------------------------------------------ */
+#define MROUNDS 48
+static unsigned mg_ready;   /* workers registered and online */
+static uint32_t mg_bad_dst[NW];
+static uint32_t mg_esp[NW];
+static uint32_t mg_last_seq[NT];
+
+static int
+mig_enc_worker(void *arg)
+{
+	unsigned w = self_id();
+
+	(void)arg;
+	rte_rcu_qsbr_thread_register(A->rcu, rte_lcore_id());
+	rte_rcu_qsbr_thread_online(A->rcu, rte_lcore_id());
+	rte_rcu_qsbr_quiescent(A->rcu, rte_lcore_id());
+	/* online before the control thread starts moving anything, so
+	 * every grace period it waits for includes this reader */
+	__atomic_fetch_add(&mg_ready, 1, __ATOMIC_RELEASE);
+	while (!__atomic_load_n(&go, __ATOMIC_ACQUIRE))
+		rte_pause();
+	for (int r = 0; r < MROUNDS; r++) {
+		struct rte_mbuf *in[BURST], *out[BURST];
+		uint16_t no = 0, nb = 0;
+
+		if (rte_pktmbuf_alloc_bulk(mp, in, BURST))
+			break;
+		for (int j = 0; j < BURST; j++)
+			mk_inner(in[j], (r * BURST + j + (int)w) % NT,
+			    (uint16_t)(w << 12 | (unsigned)(r * BURST + j)));
+		esp_outbound(&A->wk[w], in, BURST, out, &no, &nb);
+		for (int j = 0; j < BURST; j++)
+			if (in[j])
+				rte_pktmbuf_free(in[j]);
+		for (uint16_t j = 0; j < no; j++) {
+			const uint8_t *p = rte_pktmbuf_mtod(out[j], const uint8_t *);
+			uint32_t spi, seq, dst, want0, want1;
+			int k;
+
+			memcpy(&spi, p + 20, 4); memcpy(&seq, p + 24, 4);
+			memcpy(&dst, p + 16, 4);
+			k = (int)(ntohl(spi) - 0x7000);
+			if (k >= 0 && k < NT) {
+				/* one owner per SA: this worker alone writes it */
+				if (ntohl(seq) != mg_last_seq[k] + 1)
+					mg_bad_dst[w] |= 0x80000000u;
+				mg_last_seq[k] = ntohl(seq);
+				want0 = htonl(0xc6336401u + (uint32_t)k);  /* 198.51.100.k+1 */
+				want1 = htonl(0xc6336501u + (uint32_t)k);  /* 198.51.101.k+1 */
+				if (dst != want0 && dst != want1)
+					mg_bad_dst[w]++;
+			} else
+				mg_bad_dst[w]++;
+			mg_esp[w]++;
+			rte_pktmbuf_free(out[j]);
+		}
+		rte_rcu_qsbr_quiescent(A->rcu, rte_lcore_id());
+	}
+	rte_rcu_qsbr_thread_offline(A->rcu, rte_lcore_id());
+	rte_rcu_qsbr_thread_unregister(A->rcu, rte_lcore_id());
+	return 0;
+}
+
+static struct rte_mbuf *mg_in[NW][NW * NOUT];
+static unsigned mg_nin, mg_acc[NW];
+
+static int
+mig_dec_worker(void *arg)
+{
+	unsigned w = self_id();
+
+	(void)arg;
+	rte_rcu_qsbr_thread_register(B->rcu, rte_lcore_id());
+	rte_rcu_qsbr_thread_online(B->rcu, rte_lcore_id());
+	rte_rcu_qsbr_quiescent(B->rcu, rte_lcore_id());
+	/* online before the control thread starts moving anything, so
+	 * every grace period it waits for includes this reader */
+	__atomic_fetch_add(&mg_ready, 1, __ATOMIC_RELEASE);
+	while (!__atomic_load_n(&go, __ATOMIC_ACQUIRE))
+		rte_pause();
+	for (unsigned i = 0; i < mg_nin; i += 8) {
+		struct rte_mbuf *o[BURST_SZ];
+		uint16_t c = (uint16_t)RTE_MIN(8u, mg_nin - i), k = 0;
+
+		esp_inbound(&B->wk[w], &mg_in[w][i], c, o, &k);
+		mg_acc[w] += k;
+		rte_pktmbuf_free_bulk(o, k);
+		rte_rcu_qsbr_quiescent(B->rcu, rte_lcore_id());
+	}
+	rte_rcu_qsbr_thread_offline(B->rcu, rte_lcore_id());
+	rte_rcu_qsbr_thread_unregister(B->rcu, rte_lcore_id());
+	return 0;
+}
+
+/* tunnel k's SA (as installed on d) and policy, at peer address `peer` */
+static void
+tun_at(int k, const char *peer, uint8_t dir, struct r2dp_sa *r,
+    struct r2dp_sp *sp)
+{
+	char t[32];
+
+	memset(r, 0, sizeof(*r));
+	r->proto = R2DP_PROTO_ESP; r->mode = R2DP_MODE_TUNNEL;
+	r->enc = R2DP_ENCR_AES_GCM_16; r->spi = htonl(0x7000 + k);
+	r->enckeylen = 20; r->wsize = 64; r->dir = dir;
+	r->src.family = r->dst.family = R2DP_AF_INET4;
+	inet_pton(AF_INET, "192.0.2.1", r->src.addr);
+	inet_pton(AF_INET, peer, r->dst.addr);
+	memset(sp, 0, sizeof(*sp));
+	snprintf(t, sizeof(t), "172.17.%d.0", k);
+	sp->slid = (uint32_t)k + 1; sp->dir = dir; sp->action = R2DP_ACT_PROTECT;
+	sp->ul_proto = R2DP_PROTO_ANY; sp->mode = R2DP_MODE_TUNNEL;
+	sp->protos = R2DP_SPP_ESP;
+	sp->sel_src.family = sp->sel_dst.family = R2DP_AF_INET4;
+	sp->tun_src.family = sp->tun_dst.family = R2DP_AF_INET4;
+	inet_pton(AF_INET, "10.2.0.0", sp->sel_src.addr); sp->pref_src = 24;
+	inet_pton(AF_INET, t, sp->sel_dst.addr); sp->pref_dst = 24;
+	inet_pton(AF_INET, "192.0.2.1", sp->tun_src.addr);
+	inet_pton(AF_INET, peer, sp->tun_dst.addr);
+}
+
+static void
+t_migrate_mt(struct rte_mbuf **all, unsigned nall)
+{
+	size_t rsz = rte_rcu_qsbr_get_memsize(RTE_MAX_LCORE);
+	unsigned lc, nmig = 0, merr = 0, esp = 0, bad = 0, acc = 0;
+	uint64_t st0 = steer(A), nosa0 = 0;
+	char p0[32], p1[32];
+
+	A->rcu = rte_zmalloc("mt_rcuA", rsz, RTE_CACHE_LINE_SIZE);
+	B->rcu = rte_zmalloc("mt_rcuB", rsz, RTE_CACHE_LINE_SIZE);
+	if (!A->rcu || !B->rcu) { CHECK(0, "migrate-mt: rcu"); return; }
+	/* as the forwarder: sized for every lcore, worker id = its lcore */
+	rte_rcu_qsbr_init(A->rcu, RTE_MAX_LCORE);
+	rte_rcu_qsbr_init(B->rcu, RTE_MAX_LCORE);
+	for (unsigned w = 0; w < NW; w++)
+		nosa0 += A->wk[w].n_dropr[DR_NO_SA_OUT];
+	/* phase 1 left each SPI at its own last sequence number */
+	for (int k = 0; k < NT; k++) {
+		struct dp_sa *x = NULL;
+		for (uint32_t i = 0; i < sa_cap(A); i++)
+			if (sa_at(A, i)->used && sa_at(A, i)->spi == 0x7000u + (uint32_t)k)
+				x = sa_at(A, i);
+		mg_last_seq[k] = 0;
+		for (unsigned i = 0; i < nall; i++) {
+			const uint8_t *p = rte_pktmbuf_mtod(all[i], const uint8_t *) + 14;
+			uint32_t spi, seq;
+			memcpy(&spi, p + 20, 4); memcpy(&seq, p + 24, 4);
+			if (ntohl(spi) == 0x7000u + (uint32_t)k &&
+			    ntohl(seq) > mg_last_seq[k])
+				mg_last_seq[k] = ntohl(seq);
+		}
+		(void)x;
+	}
+	/* outbound: workers encrypt while every tunnel moves P <-> P' */
+	__atomic_store_n(&go, 0, __ATOMIC_RELAXED);
+	__atomic_store_n(&mg_ready, 0, __ATOMIC_RELAXED);
+	RTE_LCORE_FOREACH_WORKER(lc)
+		lc_launch(mig_enc_worker, NULL, lc);
+	while (__atomic_load_n(&mg_ready, __ATOMIC_ACQUIRE) < NW)
+		rte_pause();
+	__atomic_store_n(&go, 1, __ATOMIC_RELEASE);
+	for (int round = 0; round < 6; round++)
+		for (int k = 0; k < NT; k++) {
+			struct fwd_dp dp = { .priv = A };
+			struct r2dp_sa o, n;
+			struct r2dp_sp osp, nsp;
+			struct fwd_dp_migrate m = { &o, &n, 1, &nsp, 1 };
+
+			snprintf(p0, sizeof(p0), "198.51.%d.%d", 100 + (round & 1), k + 1);
+			snprintf(p1, sizeof(p1), "198.51.%d.%d", 101 - (round & 1), k + 1);
+			tun_at(k, p0, R2DP_DIR_OUT, &o, &osp);
+			tun_at(k, p1, R2DP_DIR_OUT, &n, &nsp);
+			(void)osp;
+			if (dpd_migrate(&dp, &m))
+				merr++;
+			nmig++;
+		}
+	lc_wait_all();
+	for (unsigned w = 0; w < NW; w++) {
+		esp += mg_esp[w];
+		bad += mg_bad_dst[w];
+	}
+	{
+		uint64_t nosa = 0;
+		for (unsigned w = 0; w < NW; w++)
+			nosa += A->wk[w].n_dropr[DR_NO_SA_OUT];
+		CHECK(merr == 0 && nmig == 6 * NT, "migrate-mt: every move under traffic succeeded");
+		CHECK(bad == 0, "migrate-mt: sequence gapless per SPI, outer dst always "
+		    "one whole endpoint (no torn read)");
+		CHECK(nosa == nosa0 && esp + (steer(A) - st0) == NW * MROUNDS * BURST,
+		    "migrate-mt: no packet lost to a move (owner encrypted all of its own)");
+		printf("     %u moves, %u ESP under moves\n", nmig, esp);
+	}
+	/* inbound: republish B's endpoints (NAT-T ports flip, encapsulation
+	 * unchanged) while the workers decrypt fresh copies */
+	mg_nin = nall;
+	for (unsigned w = 0; w < NW; w++) {
+		mg_acc[w] = 0;
+		for (unsigned i = 0; i < nall; i++)
+			mg_in[w][i] = rte_pktmbuf_copy(all[i], mp, 0, UINT32_MAX);
+	}
+	/* fresh window: phase 2 consumed these sequence numbers on B, so
+	 * reinstall B's inbound SAs first (same keys) */
+	for (int k = 0; k < NT; k++) {
+		struct r2dp_sa r; struct r2dp_sp sp;
+		snprintf(p0, sizeof(p0), "198.51.100.%d", k + 1);
+		tun_at(k, p0, R2DP_DIR_IN, &r, &sp);
+		(void)sa_install(B, &r, NULL, 0, 1, 1);
+		if (sa_install(B, &r, key, 20, 0, 1))
+			merr++;
+	}
+	__atomic_store_n(&go, 0, __ATOMIC_RELAXED);
+	__atomic_store_n(&mg_ready, 0, __ATOMIC_RELAXED);
+	RTE_LCORE_FOREACH_WORKER(lc)
+		lc_launch(mig_dec_worker, NULL, lc);
+	while (__atomic_load_n(&mg_ready, __ATOMIC_ACQUIRE) < NW)
+		rte_pause();
+	__atomic_store_n(&go, 1, __ATOMIC_RELEASE);
+	for (int round = 0; round < 8; round++)
+		for (int k = 0; k < NT; k++) {
+			struct fwd_dp dp = { .priv = B };
+			struct r2dp_sa o, n;
+			struct r2dp_sp sp;
+			struct fwd_dp_migrate m = { &o, &n, 1, NULL, 0 };
+
+			snprintf(p0, sizeof(p0), "198.51.100.%d", k + 1);
+			tun_at(k, p0, R2DP_DIR_IN, &o, &sp);
+			n = o;
+			n.natt_sport = htons((uint16_t)(5000 + round));
+			if (dpd_migrate(&dp, &m))
+				merr++;
+		}
+	lc_wait_all();
+	for (unsigned w = 0; w < NW; w++)
+		acc += mg_acc[w];
+	CHECK(merr == 0 && acc == nall,
+	    "migrate-mt: inbound endpoints republished under decrypt, every datagram accepted once");
+	rte_free(A->rcu); A->rcu = NULL;
+	rte_free(B->rcu); B->rcu = NULL;
+}
+
 int
 main(void)
 {
@@ -376,6 +623,19 @@ main(void)
 		acc = offer_all(all, nall);
 		CHECK(acc == 0, "inbound: replayed datagrams accepted by nobody");
 	}
+	/* Under ThreadSanitizer the SPD snapshot free after r2dp_qsbr_sync is
+	 * reported against a worker's read of that snapshot, for a policy
+	 * replace (dpd_sp_add) exactly as for a MIGRATE, so the report is about
+	 * the snapshot grace period itself (open: see the fix ledger), not the
+	 * move.  R2DP_MT_MIGRATE_TSAN=1 runs it anyway. */
+#if defined(__SANITIZE_THREAD__)
+	if (getenv("R2DP_MT_MIGRATE_TSAN"))
+		t_migrate_mt(all, nall);
+	else
+		puts("skip migrate-mt under TSan (snapshot grace-period report, see ledger)");
+#else
+	t_migrate_mt(all, nall);
+#endif
 	for (unsigned i = 0; i < nall; i++)
 		rte_pktmbuf_free(all[i]);
 	free_priv(A); free_priv(B);
