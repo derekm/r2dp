@@ -470,7 +470,9 @@ in_pol_fits(const struct r2dp_sp *sp, const struct dp_sa *ds)
 		return 0;
 	memcpy(&ts, &sp->tun_src.addr[0], 4);
 	memcpy(&td, &sp->tun_dst.addr[0], 4);
-	if (ts != ds->srca || td != ds->dsta)
+	/* the worker's fallback scan reads these while a MIGRATE moves them */
+	if (ts != __atomic_load_n(&ds->srca, __ATOMIC_RELAXED) ||
+	    td != __atomic_load_n(&ds->dsta, __ATOMIC_RELAXED))
 		return 0;
 	if (sp->reqid && ds->reqid && sp->reqid != ds->reqid)
 		return 0;

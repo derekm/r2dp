@@ -88,6 +88,17 @@ dp_mbuf_pool_size(unsigned nports, unsigned nb_wk, unsigned nlcores)
 #define RP_BITS  R2DP_MAX_REPLAY_WIN  /* >= the largest window ctl accepts */
 #define RP_WORDS (RP_BITS / 64)
 
+/* An SA's egress endpoints after an R2DP_MIGRATE: immutable once published
+ * (release store into dp_sa.ep, acquire load on the worker), replaced by
+ * another copy and freed only after a QSBR grace period.  NULL: the SA has
+ * never moved and uses what it was installed with (the rte_ipsec tunnel
+ * header template and the natt fields below). */
+struct dp_ep {
+	uint32_t src, dst;        /* raw wire order, as srca/dsta */
+	uint16_t sport, dport;    /* network order; NAT-T only */
+	uint8_t  natt;            /* R2DP_NATT_* */
+};
+
 struct dp_sa {
 	struct rte_ipsec_sa *sa;      /* opaque, allocated from the ipsec lib */
 	struct rte_ipsec_session sess;/* ipsec session bound to the crypto dev */
@@ -138,7 +149,23 @@ struct dp_sa {
 	 * the device has handed every op back (WORKER W2). */
 	uint32_t           pins;
 	uint8_t            zombie;
+	struct dp_ep      *ep;       /* published endpoints after MIGRATE */
 };
+
+static inline const struct dp_ep *
+sa_ep(const struct dp_sa *ds)
+{
+	return __atomic_load_n(&ds->ep, __ATOMIC_ACQUIRE);
+}
+
+/* Effective NAT-T encapsulation (the worker's view: a MIGRATE may change it) */
+static inline uint8_t
+sa_natt(const struct dp_sa *ds)
+{
+	const struct dp_ep *ep = sa_ep(ds);
+
+	return ep ? ep->natt : ds->natt;
+}
 
 /* SPD entry mirror for the egress (outbound) worker: populated by dpd_sp_add/
  * dpd_sp_del so worker_inner can select a policy without touching ctl.  M1:
@@ -342,6 +369,7 @@ struct dpdk_priv {
 	/* growth stats; inject_grow_fail is a test hook (fail that many
 	 * allocations as if out of memory) */
 	uint64_t            n_grow, n_grow_fail;
+	uint64_t            n_migrate;    /* SAs moved by MIGRATE (ctl-only) */
 	uint32_t            inject_grow_fail;
 	struct dp_spd      *spd;      /* published policy snapshot (see above) */
 	uint64_t            n_spd_fail; /* snapshot rebuilds that failed (ENOMEM) */
@@ -573,6 +601,7 @@ int
 in_pol_fits(const struct r2dp_sp *sp, const struct dp_sa *ds);
 int
 spd_rebuild_ex(struct dpdk_priv *d, int policies_changed);
+int dpd_migrate(struct fwd_dp *dp, const struct fwd_dp_migrate *mg);
 void
 spd_teardown(struct dpdk_priv *d);
 /* ctl idle hook: compact the OUT classifier once the policy set is quiet */

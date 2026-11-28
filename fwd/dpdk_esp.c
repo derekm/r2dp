@@ -522,7 +522,7 @@ bad:
 			rte_pktmbuf_free(pm[i]);
 			pm[i] = NULL;
 			sas[i] = NULL;
-		} else if ((ds->natt == R2DP_NATT_ESPINUDP) != pnat[i]) {
+		} else if ((sa_natt(ds) == R2DP_NATT_ESPINUDP) != pnat[i]) {
 			DROP(w, DR_ENCAP, 1);
 			rte_pktmbuf_free(pm[i]);
 			pm[i] = NULL;
@@ -783,7 +783,7 @@ esp_outbound(struct dp_wk *w, struct rte_mbuf *bufs[], uint16_t nr,
 			 * dropped and counted here, not silently lost at TX. */
 			why = DR_TOO_BIG;
 			if (d->out_mtu && 20u +
-			    (ds->natt == R2DP_NATT_ESPINUDP ? 8u : 0u) + 8u + 8u +
+			    (sa_natt(ds) == R2DP_NATT_ESPINUDP ? 8u : 0u) + 8u + 8u +
 			    ((iplen + 2u + 3u) & ~3u) + 16u > d->out_mtu)
 				goto drop;
 		}
@@ -849,10 +849,25 @@ drop:
 			{
 				struct rte_ipv4_hdr *oip =
 				    rte_pktmbuf_mtod(m, struct rte_ipv4_hdr *);
+				/* One load per packet: a MIGRATE publishes a whole
+				 * new endpoint set, never a half-updated one. */
+				const struct dp_ep *ep = sa_ep(ds);
+				uint8_t natt = ep ? ep->natt : ds->natt;
+				uint16_t nsport = ep ? ep->sport : ds->natt_sport;
+				uint16_t ndport = ep ? ep->dport : ds->natt_dport;
+
+				/* moved SA: the rte_ipsec tunnel template still
+				 * carries the install-time outer addresses (its
+				 * sequence state is what must survive, so it is
+				 * not rebuilt); write the current ones */
+				if (ep && oip && (oip->version_ihl >> 4) == 4) {
+					oip->src_addr = ep->src;
+					oip->dst_addr = ep->dst;
+				}
 				/* NAT-T egress (RFC 3948 s2.1): insert an 8-byte UDP header
 				 * after the outer IP, ESP right behind it (no marker: that
 				 * is IKE's), ports as iked negotiated, checksum 0. */
-				if (ds->natt == R2DP_NATT_ESPINUDP && oip &&
+				if (natt == R2DP_NATT_ESPINUDP && oip &&
 				    (oip->version_ihl >> 4) == 4) {
 					uint8_t ihl = (oip->version_ihl & 0x0f) * 4;
 					uint32_t len = rte_pktmbuf_pkt_len(m);
@@ -867,8 +882,8 @@ drop:
 						memmove(base, base + 8, ihl);
 						oip = (struct rte_ipv4_hdr *)base;
 						uh = (struct rte_udp_hdr *)(base + ihl);
-						uh->src_port = ds->natt_sport;
-						uh->dst_port = ds->natt_dport;
+						uh->src_port = nsport;
+						uh->dst_port = ndport;
 						plen = (uint16_t)(len - ihl + 8);
 						uh->dgram_len = rte_cpu_to_be_16(plen);
 						uh->dgram_cksum = 0;

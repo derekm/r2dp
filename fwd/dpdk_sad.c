@@ -356,6 +356,7 @@ sa_slot_free(struct dpdk_priv *d, struct dp_sa *ds)
 	if (ds->sa)
 		rte_ipsec_sa_fini(ds->sa);
 	rte_free(ds->sa);
+	free(ds->ep);    /* past the retire grace period: no reader left */
 	{
 		/* zero around `used` (already 0 via the release store in
 		 * sa_slot_retire): a stale binding may still load it */
@@ -690,6 +691,281 @@ dpd_sa_set_hard_time(struct fwd_dp *dp, uint32_t spi, uint32_t dip,
 	}
 	rte_spinlock_unlock(&d->lock);
 	return rc;
+}
+
+/* ---- MIGRATE ---------------------------------------------------------- */
+/* Move SAs and their tunnel policies to new endpoints in place (MOBIKE,
+ * NAT mapping change).  Nothing is reinstalled: the rte_ipsec SA with its
+ * sequence counter and replay window, the crypto session, the owning worker
+ * and every op in flight on it stay exactly as they are.  What changes is
+ * published the way everything else is here:
+ *   - egress endpoints: a fresh immutable dp_ep per SA, release-stored; the
+ *     worker loads it once per packet, so a packet leaves either wholly old
+ *     or wholly new (ops in flight at the swap leave with the new ones);
+ *   - inbound lookup key (spi, dst): the new key is added beside the old,
+ *     both naming the same session, and the old one goes only after a grace
+ *     period, so a lookup in flight at the swap still finds the session;
+ *   - policies: new copies with the new tunnel endpoints, swapped in and
+ *     bound in one SPD snapshot rebuild with the moved SAs, so no snapshot
+ *     ever pairs a moved SA with an unmoved policy (no fail-closed gap).
+ * Everything that can fail (allocation, SAD insert, the rebuild) happens
+ * before the commit point and is undone on failure: all or nothing.
+ * Workers never block; only this control thread waits for grace periods. */
+struct mg_sa {
+	struct dp_sa  *ds;
+	struct dp_ep  *nep, *oep;
+	uint32_t       src, dst, dip;       /* new values */
+	uint32_t       osrc, odst, odip;    /* old values (rollback) */
+	int32_t        newkey;              /* -1: none added; 1: added */
+};
+struct mg_sp {
+	int32_t         slot;
+	struct r2dp_sp *nsp, *osp;
+	uint64_t        over;
+};
+
+static int
+mg_v4(const struct r2dp_addr *a, uint32_t *out)
+{
+	if (a->family != R2DP_AF_INET4)
+		return -EAFNOSUPPORT;
+	memcpy(out, &a->addr[0], 4);
+	return 0;
+}
+
+static void
+mg_unkey(struct dpdk_priv *d, struct mg_sa *v, uint32_t n, int new_keys)
+{
+	for (uint32_t k = 0; k < n; k++) {
+		struct rte_ipsec_sadv4_key key = { v[k].ds->spi,
+		    new_keys ? v[k].dip : v[k].odip, 0 };
+		int32_t pos;
+
+		if (v[k].newkey != 1)
+			continue;
+		pos = rte_hash_del_key(d->sad, &key);
+		if (pos >= 0)
+			v[k].newkey = -(pos + 2);   /* freed after the grace period */
+		else
+			v[k].newkey = -1;
+	}
+}
+
+static void
+mg_freekeys(struct dpdk_priv *d, struct mg_sa *v, uint32_t n)
+{
+	for (uint32_t k = 0; k < n; k++)
+		if (v[k].newkey <= -2)
+			(void)rte_hash_free_key_with_position(d->sad,
+			    -(v[k].newkey + 2));
+}
+
+int
+dpd_migrate(struct fwd_dp *dp, const struct fwd_dp_migrate *mg)
+{
+	struct dpdk_priv *d = dp->priv;
+	struct mg_sa *v = NULL;
+	struct mg_sp *p = NULL;
+	uint32_t nv = 0, np = 0;
+	int ret = 0;
+
+	v = calloc(mg->nsa ? mg->nsa : 1, sizeof(*v));
+	p = calloc(mg->nsp ? mg->nsp : 1, sizeof(*p));
+	if (!v || !p) {
+		free(v);
+		free(p);
+		return -ENOMEM;
+	}
+	rte_spinlock_lock(&d->lock);
+	/* 1. resolve and allocate; nothing is visible yet */
+	for (uint32_t i = 0; i < mg->nsa; i++) {
+		const struct r2dp_sa *o = &mg->sa_old[i], *n = &mg->sa_new[i];
+		uint32_t odip, ndip, nsrc;
+		struct mg_sa *e = &v[nv];
+
+		if ((ret = mg_v4(&o->dst, &odip)) < 0 ||
+		    (ret = mg_v4(&n->dst, &ndip)) < 0 ||
+		    (ret = mg_v4(&n->src, &nsrc)) < 0)
+			goto undo;
+		if (n->natt_type != R2DP_NATT_NONE &&
+		    n->natt_type != R2DP_NATT_ESPINUDP) {
+			ret = -EOPNOTSUPP;
+			goto undo;
+		}
+		for (uint32_t j = 0; j < d->sa_cap; j++) {
+			struct dp_sa *x = sa_at(d, j);
+			if (x->used && !x->zombie && x->spi == ntohl(o->spi) &&
+			    x->proto == o->proto && x->dip == odip) {
+				e->ds = x;
+				break;
+			}
+		}
+		if (!e->ds) {
+			ret = -ENOENT;
+			goto undo;
+		}
+		e->nep = malloc(sizeof(*e->nep));
+		if (!e->nep) {
+			ret = -ENOMEM;
+			goto undo;
+		}
+		e->src = nsrc;
+		e->dst = ndip;
+		e->dip = ndip;      /* lookup key (spi, dst), both directions */
+		e->osrc = e->ds->srca;
+		e->odst = e->ds->dsta;
+		e->odip = e->ds->dip;
+		e->oep = e->ds->ep;
+		e->newkey = -1;
+		e->nep->src = nsrc;
+		e->nep->dst = ndip;
+		e->nep->natt = n->natt_type;
+		e->nep->sport = n->natt_sport ? n->natt_sport :
+		    rte_cpu_to_be_16(NATT_PORT);
+		e->nep->dport = n->natt_dport ? n->natt_dport :
+		    rte_cpu_to_be_16(NATT_PORT);
+		nv++;
+	}
+	for (uint32_t i = 0; i < mg->nsp; i++) {
+		struct mg_sp *e = &p[np];
+
+		e->slot = -1;
+		for (uint32_t j = 0; j < d->sp_cap; j++) {
+			const struct r2dp_sp *x = sp_at(d, j)->sp;
+			if (x && x->slid == mg->sp_new[i].slid) {
+				e->slot = (int32_t)j;
+				break;
+			}
+		}
+		if (e->slot < 0) {
+			ret = -ENOENT;
+			goto undo;
+		}
+		e->nsp = malloc(sizeof(*e->nsp));
+		if (!e->nsp) {
+			ret = -ENOMEM;
+			goto undo;
+		}
+		*e->nsp = mg->sp_new[i];
+		np++;
+	}
+	/* 2. inbound keys: add (spi, new dst) beside the old key.  A key
+	 * already naming another SA is a conflict, not something to steal. */
+	for (uint32_t k = 0; k < nv; k++) {
+		struct rte_ipsec_sadv4_key key = { v[k].ds->spi, v[k].dip, 0 };
+		void *cur = NULL;
+		int r;
+
+		if (!v[k].ds->inbound || v[k].dip == v[k].odip)
+			continue;
+		if (rte_hash_lookup_data(d->sad, &key, &cur) >= 0) {
+			ret = cur == &v[k].ds->sess ? 0 : -EEXIST;
+			if (ret)
+				goto unkey;
+			continue;
+		}
+		r = rte_hash_add_key_data(d->sad, &key, &v[k].ds->sess);
+		/* lossless: a full table grows, it does not refuse the move.
+		 * sad_grow re-keys from dp_sa.dip (still the old key) and the
+		 * new keys added so far are re-added below. */
+		if (r == -ENOSPC && d->sad_cap && sad_grow(d) == 0) {
+			for (uint32_t q = 0; q < k; q++)
+				if (v[q].newkey == 1) {
+					struct rte_ipsec_sadv4_key kq =
+					    { v[q].ds->spi, v[q].dip, 0 };
+					if (rte_hash_add_key_data(d->sad, &kq,
+					    &v[q].ds->sess) < 0)
+						v[q].newkey = -1;
+				}
+			r = rte_hash_add_key_data(d->sad, &key, &v[k].ds->sess);
+		}
+		if (r < 0) {
+			ret = r;
+			goto unkey;
+		}
+		v[k].newkey = 1;
+	}
+	for (uint32_t k = 0; k < nv; k++)
+		if (v[k].ds->inbound && v[k].dip != v[k].odip && v[k].newkey != 1) {
+			struct rte_ipsec_sadv4_key key = { v[k].ds->spi, v[k].dip, 0 };
+			void *cur = NULL;
+			if (rte_hash_lookup_data(d->sad, &key, &cur) < 0 ||
+			    cur != &v[k].ds->sess) {
+				ret = -ENOMEM;   /* lost across a growth */
+				goto unkey;
+			}
+		}
+	/* 3. publish the endpoints and the policy copies, then bind them all
+	 * in one snapshot */
+	for (uint32_t k = 0; k < nv; k++) {
+		__atomic_store_n(&v[k].ds->ep, v[k].nep, __ATOMIC_RELEASE);
+		__atomic_store_n(&v[k].ds->srca, v[k].src, __ATOMIC_RELAXED);
+		__atomic_store_n(&v[k].ds->dsta, v[k].dst, __ATOMIC_RELAXED);
+		v[k].ds->dip = v[k].dip;
+	}
+	for (uint32_t k = 0; k < np; k++) {
+		struct dp_sp_ent *e = sp_at(d, (uint32_t)p[k].slot);
+		p[k].osp = e->sp;
+		p[k].over = e->ver;
+		e->ver = ++d->sp_ver;
+		__atomic_store_n(&e->sp, p[k].nsp, __ATOMIC_RELEASE);
+	}
+	if (spd_rebuild_ex(d, np ? 1 : 0) < 0) {
+		/* the workers still run the previous snapshot: put it all back */
+		for (uint32_t k = 0; k < np; k++) {
+			struct dp_sp_ent *e = sp_at(d, (uint32_t)p[k].slot);
+			e->ver = p[k].over;
+			__atomic_store_n(&e->sp, p[k].osp, __ATOMIC_RELEASE);
+		}
+		for (uint32_t k = 0; k < nv; k++) {
+			__atomic_store_n(&v[k].ds->ep, v[k].oep, __ATOMIC_RELEASE);
+			__atomic_store_n(&v[k].ds->srca, v[k].osrc, __ATOMIC_RELAXED);
+			__atomic_store_n(&v[k].ds->dsta, v[k].odst, __ATOMIC_RELAXED);
+			v[k].ds->dip = v[k].odip;
+		}
+		ret = -ENOMEM;
+		goto unkey;
+	}
+	/* 4. commit: the old inbound keys go, then (after a grace period no
+	 * worker can still be using them) old endpoint copies, old policy
+	 * copies and the old key slots are freed */
+	for (uint32_t k = 0; k < nv; k++) {
+		struct rte_ipsec_sadv4_key key = { v[k].ds->spi, v[k].odip, 0 };
+		int32_t pos;
+
+		v[k].newkey = -1;
+		if (!v[k].ds->inbound || v[k].dip == v[k].odip)
+			continue;
+		pos = rte_hash_del_key(d->sad, &key);
+		if (pos >= 0)
+			v[k].newkey = -(pos + 2);
+	}
+	if (d->rcu)
+		r2dp_qsbr_sync(d->rcu);
+	mg_freekeys(d, v, nv);
+	for (uint32_t k = 0; k < nv; k++)
+		free(v[k].oep);
+	for (uint32_t k = 0; k < np; k++)
+		free(p[k].osp);
+	d->n_migrate += nv;
+	rte_spinlock_unlock(&d->lock);
+	free(v);
+	free(p);
+	return 0;
+unkey:
+	mg_unkey(d, v, nv, 1);
+	if (d->rcu)
+		r2dp_qsbr_sync(d->rcu);
+	mg_freekeys(d, v, nv);
+undo:
+	rte_spinlock_unlock(&d->lock);
+	for (uint32_t k = 0; k < mg->nsa; k++)
+		free(v[k].nep);
+	for (uint32_t k = 0; k < mg->nsp; k++)
+		free(p[k].nsp);
+	free(v);
+	free(p);
+	return ret;
 }
 
 /* Recover the dp_sa owning an ipsec session handed back by the SAD. */

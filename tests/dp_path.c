@@ -242,6 +242,240 @@ run(struct dpdk_priv *a, struct dpdk_priv *b, struct rte_mbuf *m,
 	return run_len(a, b, m, encrypted, got, 64);
 }
 
+/* ---- MIGRATE (MOBIKE) ------------------------------------------------- */
+static void
+set4(struct r2dp_addr *a, const char *ip)
+{
+	a->family = R2DP_AF_INET4;
+	inet_pton(AF_INET, ip, a->addr);
+}
+
+/* Move one SA (and optionally one policy) of d from 192.0.2.1->.2 (or
+ * whatever `o` says) to src->dst with the given NAT-T encapsulation. */
+static int
+mig(struct dpdk_priv *d, const struct r2dp_sa *o, const char *src,
+    const char *dst, uint8_t natt, uint16_t sport, uint16_t dport,
+    const struct r2dp_sp *sp, struct r2dp_sa *out_new)
+{
+	struct fwd_dp dp = { .priv = d };
+	struct r2dp_sa n = *o;
+	struct r2dp_sp nsp;
+	struct fwd_dp_migrate m = { o, &n, 1, NULL, 0 };
+	int r;
+
+	set4(&n.src, src);
+	set4(&n.dst, dst);
+	n.natt_type = natt;
+	n.natt_sport = htons(sport);
+	n.natt_dport = htons(dport);
+	if (sp) {
+		nsp = *sp;
+		set4(&nsp.tun_src, src);
+		set4(&nsp.tun_dst, dst);
+		m.sp_new = &nsp;
+		m.nsp = 1;
+	}
+	r = dpd_migrate(&dp, &m);
+	if (out_new)
+		*out_new = r == 0 ? n : *o;
+	return r;
+}
+
+/* Encrypt one frame on a; return the ESP frame (outer IPv4 first) or NULL */
+static struct rte_mbuf *
+enc1(struct dpdk_priv *a, uint8_t *want)
+{
+	struct rte_mbuf *in[1], *esp[1] = { NULL };
+	uint16_t nout = 0, nb = 0;
+
+	in[0] = inner_frame("10.0.1.5", "10.0.2.5", 1, 0, want);
+	if (!in[0])
+		return NULL;
+	esp_outbound(&a->wk[0], in, 1, esp, &nout, &nb);
+	if (nb && in[0])
+		rte_pktmbuf_free(in[0]);
+	return nout == 1 ? esp[0] : NULL;
+}
+
+static int
+dec1(struct dpdk_priv *b, struct rte_mbuf *esp, const uint8_t *want)
+{
+	struct rte_mbuf *v[1] = { esp }, *dec[BURST_SZ];
+	uint16_t ndec = 0;
+	int ok;
+
+	if (!rte_pktmbuf_prepend(esp, 14)) { rte_pktmbuf_free(esp); return 0; }
+	memset(rte_pktmbuf_mtod(esp, uint8_t *), 0, 14);
+	rte_pktmbuf_mtod(esp, uint8_t *)[12] = 0x08;
+	esp_inbound(&b->wk[0], v, 1, dec, &ndec);
+	if (ndec != 1)
+		return 0;
+	ok = rte_pktmbuf_pkt_len(dec[0]) == 64 &&
+	    !memcmp(rte_pktmbuf_mtod(dec[0], uint8_t *), want, 64);
+	rte_pktmbuf_free(dec[0]);
+	return ok;
+}
+
+/* outer header facts of an ESP frame from enc1 */
+static void
+outer(struct rte_mbuf *m, char *src, char *dst, int *udp, uint16_t *sp,
+    uint16_t *dp, uint32_t *seq)
+{
+	const uint8_t *f = rte_pktmbuf_mtod(m, const uint8_t *);
+	unsigned off = (f[0] & 15) * 4;
+
+	inet_ntop(AF_INET, f + 12, src, 16);
+	inet_ntop(AF_INET, f + 16, dst, 16);
+	*udp = f[9] == IPPROTO_UDP;
+	*sp = *dp = 0;
+	if (*udp) {
+		*sp = (uint16_t)(f[off] << 8 | f[off + 1]);
+		*dp = (uint16_t)(f[off + 2] << 8 | f[off + 3]);
+		off += 8;
+	}
+	*seq = (uint32_t)f[off + 4] << 24 | (uint32_t)f[off + 5] << 16 |
+	    (uint32_t)f[off + 6] << 8 | f[off + 7];
+}
+
+static void
+t_migrate(void)
+{
+	struct dpdk_priv *a = mk_priv("MA"), *b = mk_priv("MB");
+	struct fwd_dp dpa = { .priv = a }, dpb = { .priv = b };
+	struct r2dp_sa sa, sb, na, nb2;
+	struct r2dp_sp spa, spb;
+	struct rte_mbuf *m;
+	uint8_t want[64];
+	char s[16], t[16];
+	int udp, okall;
+	uint16_t sp, dp;
+	uint32_t seq0 = 0, seq;
+	struct dp_sa *xa, *xb;
+
+	if (!a || !b) { CHECK(0, "migrate: setup"); return; }
+	memset(&spa, 0, sizeof(spa));
+	spa.slid = 7; spa.dir = R2DP_DIR_OUT; spa.action = R2DP_ACT_PROTECT;
+	spa.mode = R2DP_MODE_TUNNEL; spa.ul_proto = R2DP_PROTO_ANY;
+	set4(&spa.sel_src, "10.0.0.0"); spa.pref_src = 16;
+	set4(&spa.sel_dst, "10.0.0.0"); spa.pref_dst = 16;
+	set4(&spa.tun_src, "192.0.2.1"); set4(&spa.tun_dst, "192.0.2.2");
+	spb = spa; spb.dir = R2DP_DIR_IN;
+	dpd_sp_add(&dpa, &spa);
+	dpd_sp_add(&dpb, &spb);
+	mk_sa(&sa, 0x7001); sa.dir = R2DP_DIR_OUT;
+	mk_sa(&sb, 0x7001); sb.dir = R2DP_DIR_IN;
+	CHECK(sa_install(a, &sa, key, 20, 0, 0) == 0 &&
+	    sa_install(b, &sb, key, 20, 0, 1) == 0, "migrate: SA pair installed");
+	okall = 1;
+	for (int i = 0; i < 3; i++) {
+		m = enc1(a, want);
+		if (!m) { okall = 0; break; }
+		outer(m, s, t, &udp, &sp, &dp, &seq0);
+		okall &= dec1(b, m, want);
+	}
+	CHECK(okall && seq0 == 3 && !strcmp(s, "192.0.2.1") &&
+	    !strcmp(t, "192.0.2.2") && !udp, "migrate: traffic before the move");
+	xa = sa_at(a, 0); xb = sa_at(b, 0);
+
+	/* rollback: a move that names an SA the dataplane lacks changes nothing */
+	{
+		struct r2dp_sa two[2] = { sa, sa }, nw[2];
+		struct fwd_dp_migrate mm = { two, nw, 2, NULL, 0 };
+		nw[0] = sa; set4(&nw[0].src, "198.51.100.1");
+		set4(&nw[0].dst, "198.51.100.2");
+		two[1].spi = htonl(0x7999); nw[1] = two[1];
+		CHECK(dpd_migrate(&dpa, &mm) == -ENOENT && !xa->ep &&
+		    xa->dsta == sa_at(a, 0)->dsta, "migrate: unknown SA -> ENOENT, nothing moved");
+	}
+	/* rollback: the new inbound key belongs to another SA */
+	{
+		struct r2dp_sa o; mk_sa(&o, 0x7001); o.dir = R2DP_DIR_IN;
+		set4(&o.dst, "198.51.100.2");
+		CHECK(sa_install(b, &o, key, 20, 0, 1) == 0, "migrate: decoy SA at the new key");
+		CHECK(mig(b, &sb, "198.51.100.1", "198.51.100.2", 0, 0, 0, &spb, NULL)
+		    == -EEXIST && !xb->ep && b->sad_n == 2,
+		    "migrate: key held by another SA -> EEXIST, nothing moved");
+		CHECK(sa_install(b, &o, NULL, 0, 1, 1) == 0 && b->sad_n == 1,
+		    "migrate: decoy removed");
+	}
+	/* IPv6 endpoints: the DPDK plane is IPv4-only and says so */
+	{
+		struct fwd_dp_migrate mm; struct r2dp_sa n6 = sa;
+		n6.dst.family = R2DP_AF_INET6;
+		mm = (struct fwd_dp_migrate){ &sa, &n6, 1, NULL, 0 };
+		CHECK(dpd_migrate(&dpa, &mm) == -EAFNOSUPPORT && !xa->ep,
+		    "migrate: IPv6 endpoints -> EAFNOSUPPORT, nothing moved");
+	}
+
+	/* 1. address move (RFC 4555 UPDATE_SA_ADDRESSES), no NAT */
+	CHECK(mig(a, &sa, "198.51.100.1", "198.51.100.2", 0, 0, 0, &spa, &na) == 0 &&
+	    mig(b, &sb, "198.51.100.1", "198.51.100.2", 0, 0, 0, &spb, &nb2) == 0,
+	    "migrate: both ends moved");
+	m = enc1(a, want);
+	CHECK(m != NULL, "migrate: still encrypts after the move (policy rebound)");
+	if (m) {
+		outer(m, s, t, &udp, &sp, &dp, &seq);
+		CHECK(!strcmp(s, "198.51.100.1") && !strcmp(t, "198.51.100.2") && !udp,
+		    "migrate: outer header carries the new endpoints");
+		CHECK(seq == seq0 + 1, "migrate: ESP sequence continues (SA kept, not reinstalled)");
+		CHECK(dec1(b, m, want), "migrate: peer decrypts at its new address");
+	}
+	CHECK(xb->rp_top == seq0 + 1 && b->sad_n == 1,
+	    "migrate: replay window kept; old inbound key gone, one key left");
+	{
+		union rte_ipsec_sad_key k = { .v4 = { 0x7001, 0, 0 } };
+		const union rte_ipsec_sad_key *kp[1] = { &k };
+		void *v[1] = { NULL };
+		memcpy(&k.v4.dip, nb2.dst.addr, 4);
+		CHECK(dp_sad_lookup(b->sad, kp, v, 1) == 1 && v[0] == &xb->sess,
+		    "migrate: SAD finds the same session under the new key");
+		memcpy(&k.v4.dip, sb.dst.addr, 4);
+		v[0] = NULL;
+		CHECK(dp_sad_lookup(b->sad, kp, v, 1) == 0 || v[0] == NULL,
+		    "migrate: the old key no longer resolves");
+	}
+
+	/* 2. NAT appears: float to ESP-in-UDP with NAT-mapped ports */
+	CHECK(mig(a, &na, "198.51.100.1", "203.0.113.9", R2DP_NATT_ESPINUDP,
+	    4500, 4500, &(struct r2dp_sp){ 0 }, NULL) == -ENOENT,
+	    "migrate: unknown policy -> ENOENT, nothing moved");
+	spa.tun_src = na.src; spa.tun_dst = na.dst;
+	spb.tun_src = nb2.src; spb.tun_dst = nb2.dst;
+	{
+		/* a sits behind the NAT: it sends 4500->4500, b answers to
+		 * a's mapped port (no NAT box in this test, so a's frames
+		 * reach b unrewritten) */
+		int r1 = mig(a, &na, "198.51.100.1", "203.0.113.9",
+		    R2DP_NATT_ESPINUDP, 4500, 4500, &spa, &na);
+		int r2 = mig(b, &nb2, "198.51.100.1", "203.0.113.9",
+		    R2DP_NATT_ESPINUDP, 61000, 4500, &spb, &nb2);
+		if (r1 || r2)
+			printf("     nat-t move: a=%d b=%d\n", r1, r2);
+		CHECK(!r1 && !r2, "migrate: NAT-T move on both ends");
+	}
+	m = enc1(a, want);
+	if (m) {
+		outer(m, s, t, &udp, &sp, &dp, &seq);
+		CHECK(udp && sp == 4500 && dp == 4500 && !strcmp(t, "203.0.113.9") &&
+		    seq == seq0 + 2, "migrate: ESP-in-UDP with the new ports, sequence continues");
+		CHECK(dec1(b, m, want), "migrate: peer decrypts the ESP-in-UDP frame");
+	} else
+		CHECK(0, "migrate: encrypts after the NAT-T move");
+	/* 3. NAT gone again: back to plain ESP */
+	spa.tun_src = na.src; spa.tun_dst = na.dst;
+	CHECK(mig(a, &na, "198.51.100.1", "203.0.113.9", 0, 0, 0, &spa, &na) == 0,
+	    "migrate: NAT-T off in place (same addresses)");
+	m = enc1(a, want);
+	if (m) {
+		outer(m, s, t, &udp, &sp, &dp, &seq);
+		CHECK(!udp && seq == seq0 + 3, "migrate: plain ESP again, sequence continues");
+		rte_pktmbuf_free(m);
+	} else
+		CHECK(0, "migrate: encrypts after NAT-T off");
+	CHECK(a->n_migrate == 3 && b->n_migrate == 2, "migrate: counted");
+	free_priv(a); free_priv(b);
+}
+
 int
 main(void)
 {
@@ -764,6 +998,7 @@ main(void)
 	}
 
 	free_priv(a); free_priv(b);
+	t_migrate();
 	rte_mempool_free(mp);
 	rte_cryptodev_stop(cdev);
 	rte_cryptodev_close(cdev);
