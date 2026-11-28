@@ -38,4 +38,21 @@ echo "== guard self-test =="
   expect 1 "posix guard: OS marker in a .c file" bash ci/posix-only-guard.sh
   exit $fail ) || fail=1
 
+( mkrepo "$T/ident"
+  cp "$ROOT/ci/identity-guard.sh" ci/
+  id="Derek Moore <derek.p.moore@gmail.com>"
+  git -c user.name="Derek Moore" -c user.email=derek.p.moore@gmail.com \
+	commit -q --allow-empty -m good
+  expect 0 "identity guard: canonical author+committer" \
+	env R2DP_IDENTITY="$id" bash ci/identity-guard.sh
+  GIT_AUTHOR_NAME=ci GIT_AUTHOR_EMAIL=ci@localhost git commit -q --allow-empty -m bad
+  expect 1 "identity guard: other author name" \
+	env R2DP_IDENTITY="$id" bash ci/identity-guard.sh
+  git reset -q --hard HEAD~1
+  GIT_COMMITTER_DATE="2000-01-01T00:00:00Z" git -c user.name="Derek Moore" \
+	-c user.email=derek.p.moore@gmail.com commit -q --allow-empty -m old
+  expect 1 "identity guard: committer date before parent" \
+	env R2DP_IDENTITY="$id" bash ci/identity-guard.sh
+  exit $fail ) || fail=1
+
 [ "$fail" = 0 ] && echo "== OK ==" || { echo "== FAIL =="; exit 1; }

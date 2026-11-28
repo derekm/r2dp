@@ -37,6 +37,16 @@ jobs:
         run: |
           bash ci/no-cruft-guard.sh
 
+      - name: Commit identity/timestamp guard (pushed commits only)
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: |
+          if [ -n "${BEFORE:-}" ] && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            bash ci/identity-guard.sh "$BEFORE..HEAD"
+          else
+            bash ci/identity-guard.sh
+          fi
+
       - name: POSIX-only regression guard (no Windows/MSVC in source)
         run: |
           bash ci/posix-only-guard.sh
