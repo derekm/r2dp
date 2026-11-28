@@ -17,9 +17,13 @@
 #    packet mix; the DPDK launch keeps -m 1024 because --no-huge needs a size.
 
 set -u
-H="yescorp@192.168.0.165"
-B=/home/yescorp/r2dp-p4
+# Lab harness: the target host and paths are set by the environment (the
+# defaults are the original lab box), so this is not reproducible without
+# such a host.  Exits non-zero if any backend moved no traffic.
+H="${P4_BENCH_HOST:-yescorp@192.168.0.165}"
+B="${P4_BENCH_DIR:-/home/yescorp/r2dp-p4}"
 DP="${1:-both}"
+[ "$DP" = both ] && DP="p4 dpdk"   # "both" used to match no backend
 FRAMES="${2:-400000}"
 SIZE="${3:-64}"
 KEY=00112233445566778899aabbccddeeff00112233
@@ -70,18 +74,20 @@ for trial in range(5):
     if s0 and s1 and s1[0]>s0[0]:
         rx=s1[0]-s0[0]; results.append(rx/el)
         print("trial %d wall=%.3f rx_fps=%.0f"%(trial,el,rx/el),flush=True)
-if results:
-    results.sort(); print("MEDIAN_RX_FPS=%.0f"%results[len(results)//2],flush=True)
+if not results:
+    print("FAIL: no data-plane traffic counted in %s"%LOG,flush=True); sys.exit(1)
+results.sort(); print("MEDIAN_RX_FPS=%.0f"%results[len(results)//2],flush=True)
 PYEOF
   chmod +x /tmp/p4_benchi.py
   scp -q /tmp/p4_benchi.py "$H":/home/yescorp/r2dp-p4/benchi.py
   run "cd $B && sudo -n python3 benchi.py $LOG \"$RE\" 2>&1"
 }
 
+fail=0
 for D in $DP; do
-  [ "$D" = p4 ] || [ "$D" = dpdk ] || continue
+  [ "$D" = p4 ] || [ "$D" = dpdk ] || { echo "unknown backend $D" >&2; exit 2; }
   echo "========== $D backend =========="
-  launch "$D"
-  bench_one "$D"
+  launch "$D" || fail=1
+  bench_one "$D" || { echo "FAIL: $D moved no traffic" >&2; fail=1; }
 done
-echo "done"
+[ "$fail" = 0 ] && echo "done" || { echo "FAILED" >&2; exit 1; }
