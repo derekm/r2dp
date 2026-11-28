@@ -345,8 +345,12 @@ check_lifetimes(const int *cli, int ncli)
 		}
 		stale = 0;
 		/* hard expiry just fires (once); racoon2 dislikes a second one for
-		 * an SA already teared down.  We tear it out of the SAD here. */
-		if (hard_t && el >= hard_t && !e->hard_notified) {
+		 * an SA already teared down.  We tear it out of the SAD here.  A
+		 * hard expiry whose dataplane delete failed is retried every tick
+		 * and only announced once the SA is out of service. */
+		if (e->hard_pending) {
+			sp = e->sa; sp.expired = 2; stale = 1;
+		} else if (hard_t && el >= hard_t && !e->hard_notified) {
 			e->hard_notified = 1; e->soft_notified = 1;
 			sp = e->sa; sp.expired = 2; stale = 1;
 		} else if (hard_b && nbytes >= 0 &&
@@ -372,8 +376,20 @@ check_lifetimes(const int *cli, int ncli)
 		sp.cur_bytes = nbytes > 0 ? (uint64_t)nbytes : 0;
 		sp.cur_alloc = nbytes != 0 ? 1 : 0;
 		if (stale) {
-			/* hard expiry: out of service first, then tell iked */
-			(void)sa_apply_dp(C, 0, &e->sa, NULL, 0);
+			/* hard expiry: out of service first, then tell iked.  If the
+			 * dataplane cannot withdraw it, keep the entry (the SA may
+			 * still forward) and retry next tick rather than forgetting
+			 * an SA that is still installed. */
+			int dr = sa_apply_dp(C, 0, &e->sa, NULL, 0);
+			if (dr != 0) {
+				if (!e->hard_pending)
+					fprintf(stderr, "r2dp: hard expiry spi=0x%08x: "
+					    "dataplane delete failed (%d), retrying\n",
+					    ntohl(e->sa.spi), dr);
+				e->hard_pending = 1;
+				continue;
+			}
+			e->hard_pending = 0;
 			e->used = 0; e->installed_at = 0;
 		}
 		for (int c = 0; c < ncli; c++)
@@ -482,6 +498,7 @@ do_sa(int fd, const struct r2dp_msg *m)
 		/* restart the lifetime clock on (re)install */
 		e->installed_at = time(NULL);
 		e->soft_notified = e->hard_notified = 0;
+		e->hard_pending = 0;
 		goto out_ok;
 	case R2DP_SA_UPDATE:
 		if (!e) { rc = ENOENT; goto out; }

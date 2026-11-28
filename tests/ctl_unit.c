@@ -389,6 +389,31 @@ t_expiry(void)
 	CHECK(expires(&x) == 1 && x.expired == 1 && x.cur_alloc == 0,
 	    "expiry: idle SA soft-expires with alloc 0");
 	fk_bytes = -1;
+
+	/* hard expiry whose dataplane delete fails: the SA stays known and
+	 * unannounced, the delete is retried each tick, and the one hard
+	 * EXPIRE goes out only after it is out of service.  This is the only
+	 * hard-time enforcement on backends without sa_set_hard_time (P4). */
+	mk_sa(&sa, 0x9205); sa.enckeylen = 20; sa.dir = R2DP_DIR_OUT;
+	sa.lft_hard_time = 20;
+	req(R2DP_SA_ADD, 0, &sa, sizeof(sa), key, 20, NULL);
+	sa_find(C, &sa)->installed_at -= 21;
+	fk_sa_fail = -EIO;
+	fk_sa_calls = 0;
+	check_lifetimes(cli, 1);
+	CHECK(fk_sa_calls == 1 && expires(&x) == 0 && sa_find(C, &sa),
+	    "expiry: failed hard delete keeps the SA and holds the EXPIRE");
+	check_lifetimes(cli, 1);
+	CHECK(fk_sa_calls == 2 && expires(&x) == 0 && sa_find(C, &sa),
+	    "expiry: failed hard delete is retried every tick");
+	fk_sa_fail = 0;
+	fk_del_saw_expire = -1;
+	check_lifetimes(cli, 1);
+	CHECK(fk_last_flags == 0 && fk_del_saw_expire == 0 &&
+	    expires(&x) == 1 && x.expired == 2 && x.spi == sa.spi && !sa_find(C, &sa),
+	    "expiry: retried delete succeeds, then one hard EXPIRE");
+	check_lifetimes(cli, 1);
+	CHECK(expires(&x) == 0, "expiry: retried hard reported once");
 }
 
 static void
