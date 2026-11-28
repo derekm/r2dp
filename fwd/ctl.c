@@ -237,6 +237,10 @@ do_hello(int fd, const struct r2dp_msg *m)
 	 * IPv6 is not, so it must not be advertised or racoon2 would negotiate
 	 * it and fail. */
 	a.features = R2DP_FEAT_ESN | R2DP_FEAT_NATT | R2DP_FEAT_EXPIRE;
+	/* MIGRATE only where the dataplane can move SAs in place (or there is
+	 * no dataplane: control-only mode keeps just the mirror) */
+	if (!C->dp.ops || C->dp.ops->migrate)
+		a.features |= R2DP_FEAT_MIGRATE;
 	if (C->dp.ops && C->dp.ops->caps) {
 		C->dp.ops->caps(&C->dp);
 		memcpy(a.enc_caps, C->dp.caps_bits_enc, sizeof(a.enc_caps));
@@ -759,6 +763,157 @@ do_sp(int fd, const struct r2dp_msg *m)
 	}
 }
 
+/* ------------------------------------------------------------ MIGRATE */
+static int
+reqid_fits(uint32_t want, uint32_t have)
+{
+	return !want || !have || want == have;
+}
+
+static int
+mg_addr_ok(const struct r2dp_addr *a)
+{
+	return a->family == R2DP_AF_INET4 || a->family == R2DP_AF_INET6;
+}
+
+/* Does this SA move under mg?  Live (non-larval), same proto/mode, its
+ * tunnel endpoints are the old ones (address only). */
+static int
+mg_sa_hit(const struct r2dp_migrate *mg, const struct fwd_sa_ent *e)
+{
+	return e->used && !e->larval && e->sa.proto == mg->proto &&
+	    e->sa.mode == mg->mode && reqid_fits(mg->reqid, e->sa.reqid) &&
+	    addr_same(&e->sa.src, &mg->old_src) &&
+	    addr_same(&e->sa.dst, &mg->old_dst);
+}
+
+static int
+mg_sp_hit(const struct r2dp_migrate *mg, const struct fwd_sp_ent *e)
+{
+	return e->used && (!mg->dir || e->sp.dir == mg->dir) &&
+	    e->sp.action == R2DP_ACT_PROTECT &&
+	    e->sp.mode == R2DP_MODE_TUNNEL &&
+	    reqid_fits(mg->reqid, e->sp.reqid) &&
+	    addr_same(&e->sp.tun_src, &mg->old_src) &&
+	    addr_same(&e->sp.tun_dst, &mg->old_dst);
+}
+
+static void
+mg_set_addr(struct r2dp_addr *to, const struct r2dp_addr *from)
+{
+	uint16_t port = to->port;      /* endpoints move; ports stay */
+
+	*to = *from;
+	to->port = port;
+}
+
+/* Resolve an R2DP_MIGRATE against the control SAD/SPD, hand the whole move
+ * to the dataplane in one call, and commit the mirrors only if it took.
+ * Returns 0 or a positive errno; mg->moved / moved_sp filled on success. */
+static int
+migrate_apply(struct fwd_ctl *c, struct r2dp_migrate *mg)
+{
+	struct r2dp_sa *so = NULL, *sn = NULL;
+	struct r2dp_sp *pn = NULL;
+	uint32_t *si = NULL, *pi = NULL, nsa = 0, nsp = 0;
+	int rc = 0;
+
+	if (mg->flags || !mg_addr_ok(&mg->old_src) || !mg_addr_ok(&mg->old_dst) ||
+	    !mg_addr_ok(&mg->new_src) || !mg_addr_ok(&mg->new_dst) ||
+	    mg->old_src.family != mg->old_dst.family ||
+	    mg->new_src.family != mg->new_dst.family)
+		return EINVAL;
+	if (mg->natt_type != R2DP_NATT_NONE &&
+	    mg->natt_type != R2DP_NATT_ESPINUDP)
+		return EINVAL;
+	if (mg->natt_type == R2DP_NATT_ESPINUDP &&
+	    (!mg->natt_sport || !mg->natt_dport))
+		return EINVAL;
+	if (!c->dp.ops || !c->dp.ops->migrate) {
+		/* control-only mode has nothing to move but its own mirror */
+		if (c->dp.ops)
+			return EOPNOTSUPP;
+	}
+	for (uint32_t i = 0; i < c->nsa; i++)
+		nsa += mg_sa_hit(mg, &c->sad[i]) != 0;
+	for (uint32_t i = 0; i < c->nsp; i++)
+		nsp += mg_sp_hit(mg, &c->spd[i]) != 0;
+	mg->moved = mg->moved_sp = 0;
+	if (!nsa && !nsp)
+		return 0;
+	so = calloc(nsa ? nsa : 1, sizeof(*so));
+	sn = calloc(nsa ? nsa : 1, sizeof(*sn));
+	si = calloc(nsa ? nsa : 1, sizeof(*si));
+	pn = calloc(nsp ? nsp : 1, sizeof(*pn));
+	pi = calloc(nsp ? nsp : 1, sizeof(*pi));
+	if (!so || !sn || !si || !pn || !pi) { rc = ENOMEM; goto out; }
+	nsa = nsp = 0;
+	for (uint32_t i = 0; i < c->nsa; i++) {
+		struct fwd_sa_ent *e = &c->sad[i];
+		struct r2dp_sa *n;
+
+		if (!mg_sa_hit(mg, e))
+			continue;
+		so[nsa] = e->sa;
+		n = &sn[nsa];
+		*n = e->sa;
+		mg_set_addr(&n->src, &mg->new_src);
+		mg_set_addr(&n->dst, &mg->new_dst);
+		n->natt_type = mg->natt_type;
+		if (mg->natt_type != R2DP_NATT_NONE) {
+			n->natt_sport = mg->natt_sport;
+			n->natt_dport = mg->natt_dport;
+		}
+		/* the new lookup key (spi, new dst, proto) must not be another
+		 * SA's: that one would shadow or be shadowed by the moved SA */
+		{
+			struct fwd_sa_ent *x = sa_find(c, n);
+			if (x && x != e && !mg_sa_hit(mg, x)) { rc = EEXIST; goto out; }
+		}
+		si[nsa++] = i;
+	}
+	for (uint32_t i = 0; i < c->nsp; i++) {
+		struct fwd_sp_ent *e = &c->spd[i];
+
+		if (!mg_sp_hit(mg, e))
+			continue;
+		pn[nsp] = e->sp;
+		mg_set_addr(&pn[nsp].tun_src, &mg->new_src);
+		mg_set_addr(&pn[nsp].tun_dst, &mg->new_dst);
+		pi[nsp++] = i;
+	}
+	if (c->dp.ops && c->dp.ops->migrate) {
+		struct fwd_dp_migrate dm = { so, sn, nsa, pn, nsp };
+		int derr = c->dp.ops->migrate(&c->dp, &dm);
+		if (derr) { rc = dp_errno(derr); goto out; }
+	}
+	/* commit the mirrors: same entries, new endpoints; lifetimes, notify
+	 * state and the install clock are the SA's and stay */
+	for (uint32_t k = 0; k < nsa; k++)
+		c->sad[si[k]].sa = sn[k];
+	for (uint32_t k = 0; k < nsp; k++)
+		c->spd[pi[k]].sp = pn[k];
+	mg->moved = nsa;
+	mg->moved_sp = nsp;
+out:
+	free(so); free(sn); free(si); free(pn); free(pi);
+	return rc;
+}
+
+static void
+do_migrate(int fd, const struct r2dp_msg *m)
+{
+	struct r2dp_migrate mg;
+	int rc;
+
+	memcpy(&mg, m->body, sizeof(mg));
+	rc = migrate_apply(C, &mg);
+	LOG("MIGRATE proto=%u dir=%u reqid=%u -> %d (%u SA, %u SP)", mg.proto,
+	    mg.dir, mg.reqid, rc, rc ? 0 : mg.moved, rc ? 0 : mg.moved_sp);
+	csend(fd, R2DP_MIGRATE, m->h.seq, rc, R2DP_HF_NOKEYS, &mg, sizeof(mg),
+	    NULL, 0);
+}
+
 static void
 dispatch(int fd, const struct r2dp_msg *m)
 {
@@ -770,6 +925,7 @@ dispatch(int fd, const struct r2dp_msg *m)
 		do_sa(fd, m); break;
 	case R2DP_SP_ADD: case R2DP_SP_DEL: case R2DP_SP_GET: case R2DP_SP_DUMP:
 		do_sp(fd, m); break;
+	case R2DP_MIGRATE: do_migrate(fd, m); break;
 	default:
 		csend(fd, m->h.type, m->h.seq, EPROTO, m->h.flags | R2DP_HF_NOKEYS,
 		    m->body, m->h.len - sizeof(m->h), NULL, 0);

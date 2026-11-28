@@ -201,6 +201,13 @@ r2dp_msg_validate(const struct r2dp_msg *m, size_t n)
 	case R2DP_SP_DUMP:
 		min = sizeof(struct r2dp_sp);
 		break;
+	case R2DP_MIGRATE:
+		/* fixed size: no tail (an unknown flag or trailing bytes would be
+		 * a newer client's extension this forwarder cannot honour) */
+		if (body != sizeof(struct r2dp_migrate) ||
+		    (m->h.flags & R2DP_HF_MORE))
+			return -EBADMSG;
+		return 0;
 	default:
 		return -EBADMSG;   /* unknown type: caller reports -ENOSYS */
 	}
@@ -369,6 +376,7 @@ r2dp_msg_name(uint16_t type)
 		[R2DP_SP_DUMP]   = "SP_DUMP",
 		[R2DP_EXPIRE]    = "EXPIRE",
 		[R2DP_ACQUIRE]   = "ACQUIRE",
+		[R2DP_MIGRATE]   = "MIGRATE",
 	};
 	return type < R2DP_MSG_MAX && names[type] ? names[type] : "?";
 }

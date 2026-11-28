@@ -55,6 +55,8 @@ enum r2dp_msg_type {
 	R2DP_SP_DUMP,      /* reply: one SP_DUMP per policy, MORE until last */
 	R2DP_EXPIRE,       /* f->c  struct r2dp_sa, .expired = 1 soft / 2 hard */
 	R2DP_ACQUIRE,      /* f->c  struct r2dp_sa (provisional until M4) */
+	R2DP_MIGRATE,      /* c->f  struct r2dp_migrate; reply echoes it, .moved
+	                    * filled (only if HELLO_ACK has R2DP_FEAT_MIGRATE) */
 	R2DP_MSG_MAX
 };
 
@@ -164,6 +166,7 @@ _Static_assert(sizeof(struct r2dp_hello) == 16, "r2dp_hello layout");
 #define R2DP_FEAT_EXPIRE  0x08u
 #define R2DP_FEAT_ACQUIRE 0x10u
 #define R2DP_FEAT_INLINE  0x20u
+#define R2DP_FEAT_MIGRATE 0x40u   /* R2DP_MIGRATE: move SAs to new endpoints */
 
 struct r2dp_hello_ack {
 	uint64_t epoch;          /* changes on forwarder restart: resync trigger */
@@ -239,5 +242,32 @@ struct r2dp_sp {
 	struct r2dp_addr tun_src, tun_dst;   /* tunnel endpoints (tunnel mode) */
 };
 _Static_assert(sizeof(struct r2dp_sp) == 152, "r2dp_sp layout");
+
+/* ---- MIGRATE (RFC 4555 MOBIKE / NAT mapping change) ----------------- */
+/*
+ * Move every live SA of `proto`/`mode` whose tunnel endpoints are
+ * (old_src, old_dst) -- and whose reqid fits, when both are nonzero -- to
+ * (new_src, new_dst), with the NAT-T encapsulation given here, and retarget
+ * the PROTECT tunnel policies (of `dir`, 0 = any) with those tunnel
+ * endpoints the same way.  Mirrors XFRM_MSG_MIGRATE: the SA keeps its SPI,
+ * keys, sequence numbers and replay window; nothing is reinstalled.  All
+ * or nothing: on error no SA or SP has moved.  Addresses compare without
+ * ports; .port is ignored.  Matching nothing is not an error (.moved = 0:
+ * an earlier MIGRATE for the other direction already moved them).
+ */
+struct r2dp_migrate {
+	uint32_t reqid;               /* 0 = any */
+	uint8_t  dir;                 /* R2DP_DIR_*, 0 = any (policies only) */
+	uint8_t  proto;               /* R2DP_PROTO_* */
+	uint8_t  mode;                /* R2DP_MODE_* */
+	uint8_t  natt_type;           /* R2DP_NATT_* after the move */
+	uint16_t natt_sport, natt_dport;   /* network order, NAT-T only */
+	uint32_t flags;               /* none defined: must be 0 */
+	uint32_t moved;               /* reply: SAs moved */
+	uint32_t moved_sp;            /* reply: policies retargeted */
+	struct r2dp_addr old_src, old_dst;
+	struct r2dp_addr new_src, new_dst;
+};
+_Static_assert(sizeof(struct r2dp_migrate) == 120, "r2dp_migrate layout");
 
 #endif /* R2DP_PROTO_H */

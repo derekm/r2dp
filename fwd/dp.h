@@ -27,6 +27,17 @@ struct fwd_dp;
  * it an add is an outbound (egress/encrypt) SA for the SPD-driven egress leg. */
 #define FWD_DP_SA_INBOUND 0x2
 
+/* One R2DP_MIGRATE as the control plane resolved it: sa_old[i] is the SA as
+ * installed (lookup key spi + dst + proto), sa_new[i] the same SA with only
+ * its endpoints and NAT-T encapsulation changed; sp_new[i] a policy (by
+ * slid) with only its tunnel endpoints changed. */
+struct fwd_dp_migrate {
+	const struct r2dp_sa *sa_old, *sa_new;
+	uint32_t nsa;
+	const struct r2dp_sp *sp_new;
+	uint32_t nsp;
+};
+
 struct fwd_dp_ops {
 	/* Fill the dataplane's supported-crypto bitmaps (enc_caps/integ_caps)
 	 * in the fwd_dp, not a const member of this ops table. */
@@ -58,6 +69,13 @@ struct fwd_dp_ops {
 	 * lifetime (0 = none).  Same keying as sa_set_hard_bytes. */
 	int (*sa_set_hard_time)(struct fwd_dp *dp, uint32_t spi, uint32_t dip,
 	    uint64_t deadline);
+
+	/* Optional: move SAs and tunnel policies to new endpoints in place
+	 * (R2DP_MIGRATE, see struct fwd_dp_migrate).  All or nothing: on a
+	 * negative return the dataplane is exactly as before.  Absent: the
+	 * forwarder refuses MIGRATE with EOPNOTSUPP and does not advertise
+	 * R2DP_FEAT_MIGRATE. */
+	int (*migrate)(struct fwd_dp *dp, const struct fwd_dp_migrate *mg);
 
 	/* Optional: start/stop the datapath packet threads. */
 	int (*start)(struct fwd_dp *dp);

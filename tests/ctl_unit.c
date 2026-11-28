@@ -77,10 +77,26 @@ fk_sa_set_hard_time(struct fwd_dp *dp, uint32_t spi, uint32_t dip,
 	return 0;
 }
 
+static int fk_mg_calls, fk_mg_fail;
+static struct fwd_dp_migrate fk_mg;
+static struct r2dp_sa fk_mg_sa_old, fk_mg_sa_new;
+static int
+fk_migrate(struct fwd_dp *dp, const struct fwd_dp_migrate *mg)
+{
+	(void)dp;
+	fk_mg_calls++;
+	fk_mg = *mg;
+	if (mg->nsa) {
+		fk_mg_sa_old = mg->sa_old[0];
+		fk_mg_sa_new = mg->sa_new[0];
+	}
+	return fk_mg_fail;
+}
+
 static const struct fwd_dp_ops fk_ops = {
 	.sa_add = fk_sa_add, .sp_add = fk_sp_add, .sp_del = fk_sp_del,
 	.sa_bytes = fk_sa_bytes, .sa_set_hard_bytes = fk_sa_set_hard_bytes,
-	.sa_set_hard_time = fk_sa_set_hard_time,
+	.sa_set_hard_time = fk_sa_set_hard_time, .migrate = fk_migrate,
 };
 
 static struct fwd_ctl ctl;
@@ -522,6 +538,159 @@ t_slow_client(void)
 	close(p[0]); close(p[1]);
 }
 
+/* ---- MIGRATE ---- */
+static void
+a4(struct r2dp_addr *a, const char *ip)
+{
+	memset(a, 0, sizeof(*a));
+	a->family = R2DP_AF_INET4;
+	inet_pton(AF_INET, ip, a->addr);
+}
+
+static void
+mk_mg(struct r2dp_migrate *mg, const char *os, const char *od,
+    const char *ns, const char *nd)
+{
+	memset(mg, 0, sizeof(*mg));
+	mg->proto = R2DP_PROTO_ESP; mg->mode = R2DP_MODE_TUNNEL;
+	a4(&mg->old_src, os); a4(&mg->old_dst, od);
+	a4(&mg->new_src, ns); a4(&mg->new_dst, nd);
+}
+
+static int
+sa_get_at(uint32_t spi_host, const char *dst, struct r2dp_sa *out)
+{
+	struct r2dp_sa k;
+	struct r2dp_msg r;
+	int st;
+
+	mk_sa(&k, spi_host);
+	a4(&k.dst, dst);
+	st = req(R2DP_SA_GET, R2DP_HF_NOKEYS, &k, sizeof(k), NULL, 0, &r);
+	if (st == 0 && out)
+		*out = *r2dp_msg_sa(&r);
+	return st;
+}
+
+static void
+t_migrate(void)
+{
+	struct r2dp_sa sa, g;
+	struct r2dp_sp sp;
+	struct r2dp_migrate mg;
+	struct r2dp_msg r;
+	struct r2dp_hello h = { R2DP_ROLE_IKED, 1, { 0, 0 } };
+	uint8_t key[20] = { 0 };
+	int st;
+
+	CHECK(req(R2DP_HELLO, 0, &h, sizeof(h), NULL, 0, &r) == 0 &&
+	    (((const struct r2dp_hello_ack *)r.body)->features & R2DP_FEAT_MIGRATE),
+	    "migrate: HELLO_ACK advertises R2DP_FEAT_MIGRATE");
+	/* tunnel 192.0.2.10 <-> 192.0.2.20: one SA each way + OUT/IN policy */
+	mk_sa(&sa, 0x9001); a4(&sa.src, "192.0.2.10"); a4(&sa.dst, "192.0.2.20");
+	sa.dir = R2DP_DIR_OUT; sa.enckeylen = 20;
+	CHECK(req(R2DP_SA_ADD, 0, &sa, sizeof(sa), key, 20, NULL) == 0, "migrate: out SA");
+	mk_sa(&sa, 0x9002); a4(&sa.src, "192.0.2.20"); a4(&sa.dst, "192.0.2.10");
+	sa.dir = R2DP_DIR_IN; sa.enckeylen = 20;
+	CHECK(req(R2DP_SA_ADD, 0, &sa, sizeof(sa), key, 20, NULL) == 0, "migrate: in SA");
+	mk_sp(&sp, "10.9.1.0", 24, "10.9.2.0", 24);
+	a4(&sp.tun_src, "192.0.2.10"); a4(&sp.tun_dst, "192.0.2.20");
+	CHECK(req(R2DP_SP_ADD, 0, &sp, sizeof(sp), NULL, 0, NULL) == 0, "migrate: out SP");
+	mk_sp(&sp, "10.9.2.0", 24, "10.9.1.0", 24); sp.dir = R2DP_DIR_IN;
+	a4(&sp.tun_src, "192.0.2.20"); a4(&sp.tun_dst, "192.0.2.10");
+	CHECK(req(R2DP_SP_ADD, 0, &sp, sizeof(sp), NULL, 0, NULL) == 0, "migrate: in SP");
+
+	/* outbound leg moves, NAT-T on (MOBIKE UPDATE_SA_ADDRESSES behind a NAT) */
+	mk_mg(&mg, "192.0.2.10", "192.0.2.20", "198.51.100.10", "192.0.2.20");
+	mg.dir = R2DP_DIR_OUT; mg.natt_type = R2DP_NATT_ESPINUDP;
+	mg.natt_sport = htons(4500); mg.natt_dport = htons(4500);
+	fk_mg_calls = 0;
+	st = req(R2DP_MIGRATE, R2DP_HF_NOKEYS, &mg, sizeof(mg), NULL, 0, &r);
+	CHECK(st == 0 && fk_mg_calls == 1 && fk_mg.nsa == 1 && fk_mg.nsp == 1 &&
+	    ((const struct r2dp_migrate *)r.body)->moved == 1 &&
+	    ((const struct r2dp_migrate *)r.body)->moved_sp == 1,
+	    "migrate: one SA + its OUT policy handed to the dataplane in one call");
+	CHECK(fk_mg_sa_old.spi == htonl(0x9001) && fk_mg_sa_new.spi == htonl(0x9001) &&
+	    fk_mg_sa_new.natt_type == R2DP_NATT_ESPINUDP &&
+	    fk_mg_sa_new.natt_dport == htons(4500) &&
+	    fk_mg_sa_new.enc == fk_mg_sa_old.enc,
+	    "migrate: same SA (SPI, transform) with the new endpoints and encapsulation");
+	CHECK(sa_get_at(0x9001, "192.0.2.20", &g) == 0 &&
+	    g.src.addr[0] == 198 && g.natt_type == R2DP_NATT_ESPINUDP,
+	    "migrate: control SAD mirrors the move");
+	/* idempotent second pass (the IN/FWD calls racoon2 makes per child) */
+	fk_mg_calls = 0;
+	st = req(R2DP_MIGRATE, R2DP_HF_NOKEYS, &mg, sizeof(mg), NULL, 0, &r);
+	CHECK(st == 0 && fk_mg_calls == 0 &&
+	    ((const struct r2dp_migrate *)r.body)->moved == 0,
+	    "migrate: nothing left at the old endpoints -> 0, moved=0, dataplane untouched");
+
+	/* rollback: the dataplane refuses -> nothing moves in the mirror */
+	mk_mg(&mg, "192.0.2.20", "192.0.2.10", "192.0.2.20", "198.51.100.10");
+	mg.dir = R2DP_DIR_IN;
+	fk_mg_fail = -ENOMEM;
+	st = req(R2DP_MIGRATE, R2DP_HF_NOKEYS, &mg, sizeof(mg), NULL, 0, NULL);
+	fk_mg_fail = 0;
+	CHECK(st == ENOMEM && sa_get_at(0x9002, "192.0.2.10", &g) == 0 &&
+	    sa_get_at(0x9002, "198.51.100.10", NULL) == ENOENT,
+	    "migrate: dataplane failure -> errno, control SAD unchanged (rollback)");
+	/* the new lookup key belongs to another SA */
+	mk_sa(&sa, 0x9002); a4(&sa.src, "192.0.2.99"); a4(&sa.dst, "198.51.100.10");
+	sa.dir = R2DP_DIR_IN; sa.enckeylen = 20;
+	CHECK(req(R2DP_SA_ADD, 0, &sa, sizeof(sa), key, 20, NULL) == 0, "migrate: decoy SA");
+	fk_mg_calls = 0;
+	st = req(R2DP_MIGRATE, R2DP_HF_NOKEYS, &mg, sizeof(mg), NULL, 0, NULL);
+	CHECK(st == EEXIST && fk_mg_calls == 0, "migrate: key collision -> EEXIST before the dataplane");
+	CHECK(req(R2DP_SA_DEL, R2DP_HF_NOKEYS, &sa, sizeof(sa), NULL, 0, NULL) == 0,
+	    "migrate: decoy removed");
+	st = req(R2DP_MIGRATE, R2DP_HF_NOKEYS, &mg, sizeof(mg), NULL, 0, &r);
+	CHECK(st == 0 && sa_get_at(0x9002, "198.51.100.10", NULL) == 0 &&
+	    ((const struct r2dp_migrate *)r.body)->moved_sp == 1,
+	    "migrate: inbound leg + IN policy moved");
+	/* IPv6 parity in the control plane (the backend decides support) */
+	mk_mg(&mg, "198.51.100.10", "192.0.2.20", "x", "x");
+	mg.new_src.family = mg.new_dst.family = R2DP_AF_INET6;
+	mg.new_src.addr[15] = 1; mg.new_dst.addr[15] = 2;
+	fk_mg_calls = 0;
+	st = req(R2DP_MIGRATE, R2DP_HF_NOKEYS, &mg, sizeof(mg), NULL, 0, NULL);
+	CHECK(st == 0 && fk_mg_calls == 1 && fk_mg_sa_new.dst.family == R2DP_AF_INET6,
+	    "migrate: v4 -> v6 move reaches the dataplane");
+	/* malformed */
+	mk_mg(&mg, "192.0.2.10", "192.0.2.20", "198.51.100.10", "192.0.2.20");
+	mg.new_dst.family = R2DP_AF_INET6;
+	CHECK(req(R2DP_MIGRATE, R2DP_HF_NOKEYS, &mg, sizeof(mg), NULL, 0, NULL) == EINVAL,
+	    "migrate: mixed-family endpoints -> EINVAL");
+	mk_mg(&mg, "192.0.2.10", "192.0.2.20", "198.51.100.10", "192.0.2.20");
+	mg.natt_type = R2DP_NATT_ESPINUDP;
+	CHECK(req(R2DP_MIGRATE, R2DP_HF_NOKEYS, &mg, sizeof(mg), NULL, 0, NULL) == EINVAL,
+	    "migrate: NAT-T without ports -> EINVAL");
+	mg.natt_type = 9;
+	CHECK(req(R2DP_MIGRATE, R2DP_HF_NOKEYS, &mg, sizeof(mg), NULL, 0, NULL) == EINVAL,
+	    "migrate: unknown encapsulation -> EINVAL");
+	{
+		struct r2dp_msg m;
+		memset(&m, 0, sizeof(m));
+		m.h.type = R2DP_MIGRATE;
+		CHECK(r2dp_msg_validate(&m, sizeof(m.h) + sizeof(mg) - 4) == -EBADMSG &&
+		    r2dp_msg_validate(&m, sizeof(m.h) + sizeof(mg) + 4) == -EBADMSG &&
+		    r2dp_msg_validate(&m, sizeof(m.h) + sizeof(mg)) == 0,
+		    "migrate: wire size is exact");
+	}
+	/* a dataplane without in-place migration refuses cleanly */
+	{
+		struct fwd_dp_ops no = fk_ops;
+		no.migrate = NULL;
+		ctl.dp.ops = &no;
+		mk_mg(&mg, "198.51.100.10", "192.0.2.20", "198.51.100.11", "192.0.2.20");
+		CHECK(req(R2DP_MIGRATE, R2DP_HF_NOKEYS, &mg, sizeof(mg), NULL, 0, NULL)
+		    == EOPNOTSUPP, "migrate: backend without migrate -> EOPNOTSUPP");
+		CHECK(req(R2DP_HELLO, 0, &h, sizeof(h), NULL, 0, &r) == 0 &&
+		    !(((const struct r2dp_hello_ack *)r.body)->features & R2DP_FEAT_MIGRATE),
+		    "migrate: ... and does not advertise R2DP_FEAT_MIGRATE");
+		ctl.dp.ops = &fk_ops;
+	}
+}
+
 int
 main(void)
 {
@@ -541,6 +710,7 @@ main(void)
 	t_sp_upsert();
 	t_scale();
 	t_slow_client();
+	t_migrate();
 
 	if (fails) { printf("ctl_unit: %d failures\n", fails); return 1; }
 	puts("ctl_unit: OK");
