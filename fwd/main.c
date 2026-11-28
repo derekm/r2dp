@@ -45,7 +45,7 @@ static void on_usr1(int s) { (void)s; fwd_stats_req = 1; }
 int
 main(int argc, char **argv)
 {
-	const char *sockpath = getenv("R2DP_SOCK");
+	const char *sockpath = NULL;
 	int verbose = 0;
 	const char *dpname = "dpdk";   /* --dp dpdk|kernel */
 	int dp_cleanup = 0;
@@ -55,23 +55,39 @@ main(int argc, char **argv)
 	char **eal_argv, **eal_base;
 	int eal_argc = 1, i;
 
-	if (!sockpath || !*sockpath)
-		sockpath = R2DP_DEFAULT_SOCK;
-
 	eal_argv = calloc((size_t)argc + 1, sizeof(char *));
 	if (!eal_argv)
 		return 1;
 	eal_base = eal_argv;      /* rte_eal_init advances *argv; free the base */
 	eal_argv[0] = argv[0];    /* EAL expects argv[0] = program name; rest at 1 */
 
-	/* Manual parse: keep -s/-v/-n for the control server, pass everything
-	 * else (DPDK EAL opts like --vdev/--no-pci/--huge-dir, and their
-	 * operands) to rte_eal_init.  Stops at the first bare operand. */
+	/* Manual parse: keep -s/-v/-n/--dp/--dp-cleanup/--nh-size for the
+	 * forwarder and pass everything else (DPDK EAL opts like --vdev,
+	 * --no-pci, --huge-dir and their operands) to rte_eal_init.  "--"
+	 * ends our options: what follows goes to EAL verbatim, so EAL's own
+	 * -s/-v/-n stay reachable (CONFIG CF2).  One of our value options
+	 * with no value is a usage error, not an EAL argument. */
 	for (i = 1; i < argc; i++) {
 		const char *a = argv[i];
 
+		if (strcmp(a, "--") == 0) {
+			while (++i < argc)
+				eal_argv[eal_argc++] = argv[i];
+			break;
+		}
+		if ((!strcmp(a, "-s") || !strcmp(a, "-n") || !strcmp(a, "--dp") ||
+		    !strcmp(a, "--nh-size")) && i + 1 >= argc) {
+			fprintf(stderr, "r2dp-fwd: %s needs a value\n", a);
+			free(eal_base);
+			return 2;
+		}
 		if (strcmp(a, "-s") == 0 && i + 1 < argc) {
 			sockpath = argv[++i];
+			if (!*sockpath) {
+				fprintf(stderr, "r2dp-fwd: -s: empty socket path\n");
+				free(eal_base);
+				return 2;
+			}
 		} else if (strcmp(a, "-v") == 0) {
 			verbose = 1;
 		} else if (strcmp(a, "--dp") == 0 && i + 1 < argc) {
@@ -108,6 +124,7 @@ main(int argc, char **argv)
 		}
 	}
 
+	sockpath = r2dp_sock_path(sockpath);
 	signal(SIGINT, on_sig); signal(SIGTERM, on_sig); signal(SIGPIPE, SIG_IGN);
 	signal(SIGUSR1, on_usr1);   /* dump datapath stats + drop reasons */
 

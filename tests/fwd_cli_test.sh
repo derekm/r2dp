@@ -7,7 +7,8 @@ set -u
 FWD=$1
 T=$(mktemp -d "${TMPDIR:-/tmp}/fwdcli.XXXXXX")
 trap 'rm -rf "$T"' EXIT
-EAL="--no-huge -m 256 --no-pci --no-telemetry --no-shconf --file-prefix r2dpcli$$"
+EAL0="--no-huge -m 256 --no-pci --no-telemetry --no-shconf"
+EAL="$EAL0 --file-prefix r2dpcli$$"
 fails=0
 # rc WANT CMD...: run with a timeout (a daemon that keeps serving is a fail)
 rc() { local want=$1; shift
@@ -22,6 +23,15 @@ for n in abc 0 -1 2x 99999999999 ""; do
 	rc 2 "$FWD" -s "$S" -n "$n" $EAL;  has "-n"
 done
 rc 2 "$FWD" -s "$S" --nh-size 0 $EAL
+for o in -s -n --dp --nh-size; do
+	rc 2 "$FWD" $EAL "$o";                    has "needs a value"
+done
+rc 2 "$FWD" -s "" $EAL;                       has "empty socket path"
+# CONFIG CF3: empty R2DP_SOCK is unset -> the default path, like clients
+R2DP_SOCK= timeout 10 "$FWD" $EAL0 --file-prefix r2dpE$$ >"$T/out" 2>&1 &
+EP=$!; for _ in $(seq 30); do grep -q "r2dp" "$T/out" 2>/dev/null && break; sleep 0.1; done
+kill $EP 2>/dev/null; wait $EP 2>/dev/null
+has "/run/r2dp/r2dp.sock"
 rc 2 "$FWD" -s "$S" --dp bogus $EAL
 
 # control socket that cannot be served -> exit 1, not a clean exit 0
@@ -49,16 +59,26 @@ else
 	else echo "FAIL rc=0: bad EAL option"; cat "$T/out"; fails=$((fails+1)); fi
 fi
 
+# CONFIG CF2: after "--" an EAL -n/-v reaches EAL, not our parser: a bad
+# EAL option after "--" still fails the start, -n 4 there is not workers.
+rc 2 "$FWD" -s "$T/w.sock" -n 0 $EAL;       has "-n 0"
+"$FWD" -s "$T/dd.sock" $EAL -- -n 4 >"$T/out" 2>&1 & P=$!
+for _ in $(seq 50); do [ -S "$T/dd.sock" ] && break; kill -0 $P 2>/dev/null || break; sleep 0.1; done
+if [ -S "$T/dd.sock" ]; then echo "ok   EAL -n after -- is not a worker count"
+else wait $P; r=$?; [ $r != 2 ] && echo "ok   EAL -n after -- not parsed as ours (rc=$r)" ||
+	{ echo "FAIL -n after -- parsed as workers"; cat "$T/out"; fails=$((fails+1)); }; fi
+kill $P 2>/dev/null; wait $P 2>/dev/null
+
 # SHUTDOWN SH1: a second forwarder on a live control socket must fail
 # before touching it; the first keeps its endpoint; after the owner dies
 # (even SIGKILL) a new one can take over.
 CTL=${2:-}
 S=$T/one.sock
-"$FWD" -s "$S" $EAL --file-prefix r2dpA$$ >"$T/a.out" 2>&1 & A=$!
+"$FWD" -s "$S" $EAL0 --file-prefix r2dpA$$ >"$T/a.out" 2>&1 & A=$!
 for _ in $(seq 100); do [ -S "$S" ] && break; sleep 0.1; done
 if [ -S "$S" ]; then
 	ino=$(stat -c %i "$S")
-	rc 1 "$FWD" -s "$S" $EAL --file-prefix r2dpB$$;  has "already serves"
+	rc 1 "$FWD" -s "$S" $EAL0 --file-prefix r2dpB$$;  has "already serves"
 	[ "$(stat -c %i "$S")" = "$ino" ] && kill -0 $A 2>/dev/null &&
 		echo "ok   first instance keeps its socket" ||
 		{ echo "FAIL second instance replaced the live socket"; fails=$((fails+1)); }
@@ -67,7 +87,7 @@ if [ -S "$S" ]; then
 			{ echo "FAIL hello to first instance"; cat "$T/out"; fails=$((fails+1)); }
 	fi
 	kill -9 $A; wait $A 2>/dev/null
-	"$FWD" -s "$S" $EAL --file-prefix r2dpC$$ >"$T/c.out" 2>&1 & C=$!
+	"$FWD" -s "$S" $EAL0 --file-prefix r2dpC$$ >"$T/c.out" 2>&1 & C=$!
 	ok=0
 	for _ in $(seq 100); do
 		grep -q "serving" "$T/c.out" && { ok=1; break; }
