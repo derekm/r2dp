@@ -324,6 +324,44 @@ main(void)
 		    (unsigned long long)(n_ok - ok0),
 		    (unsigned long long)(n_bad - bad0));
 		CHECK(n_ok > ok0 && n_bad == bad0, msg);
+
+		/* rekey boundary: the receiver installs the next inbound SA
+		 * (new SPI, same peer) before the sender switches.  While
+		 * growth fails those installs fill the free slots and are then
+		 * refused; the tunnels' current SAs keep decrypting. */
+		{
+			struct r2dp_sa r;
+			uint32_t p0 = peer_of(0), extra = 0;
+			int rr = 0;
+
+			memset(&r, 0, sizeof(r));
+			r.proto = R2DP_PROTO_ESP; r.mode = R2DP_MODE_TUNNEL;
+			r.enc = R2DP_ENCR_AES_GCM_16; r.enckeylen = 20; r.wsize = 64;
+			r.src.family = r.dst.family = R2DP_AF_INET4;
+			inet_pton(AF_INET, "192.0.2.1", r.src.addr);
+			memcpy(r.dst.addr, &p0, 4);
+			r.dir = R2DP_DIR_IN;
+			ok0 = n_ok; bad0 = n_bad;
+			for (uint32_t k = 0; k < 2 * DP_CHUNK; k++) {
+				r.spi = htonl(0x800000u + k);
+				rr = sa_install(B, &r, key, 20, 0, 1);
+				if (rr) break;
+				extra++;
+			}
+			t0 = now_s();
+			while (now_s() - t0 < 0.3)
+				rte_pause();
+			snprintf(msg, sizeof(msg), "rekey under failing growth: %u "
+			    "next inbound SA(s) fit, then -ENOMEM (got %d); %llu more "
+			    "intact, %llu lost", extra, rr,
+			    (unsigned long long)(n_ok - ok0),
+			    (unsigned long long)(n_bad - bad0));
+			CHECK(rr == -ENOMEM && n_ok > ok0 && n_bad == bad0, msg);
+			for (uint32_t k = 0; k < extra; k++) {
+				r.spi = htonl(0x800000u + k);
+				sa_install(B, &r, NULL, 0, 1, 1);
+			}
+		}
 		A->inject_grow_fail = B->inject_grow_fail = 0;
 	}
 	/* the half-installed tunnel (A side done, B refused, or A refused):
