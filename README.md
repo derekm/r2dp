@@ -19,7 +19,9 @@ behind the same control socket:
 - **P4/SWX** (`--dp p4`): a compiled P4 program (`p4/r2dp.p4`, from p4c's
   `examples/ipsec.p4`) run on DPDK's software pipeline (`rte_swx_pipeline` +
   the `rte_swx_ipsec` extern).  Built with `-Denable_p4=enabled`; loads
-  `p4/r2dp.out` by default (override `$R2DP_P4_SPEC`).
+  `p4/r2dp.out` by default (override `$R2DP_P4_SPEC`).  P4 has no ARP
+  learning: set `$R2DP_P4_OUTER_PEER_MAC` to the outer peer/gateway MAC, or
+  outer frames leave with a zero destination MAC.
 
 The DPDK and kernel engines interoperate with an independent ESP implementation
 in CI.  See `COVERAGE.md` for what is verified and what is not, `MILESTONES.md`

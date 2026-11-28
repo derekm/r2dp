@@ -1608,6 +1608,56 @@ static int p4_start(struct fwd_dp *dp)
 		}
 	}
 
+	/* Outer next hop (id0): source = the outer leg's own MAC, destination
+	 * = the peer/gateway MAC from R2DP_P4_OUTER_PEER_MAC (P4 has no ARP
+	 * learning yet).  Without a peer MAC the destination stays zero and is
+	 * reported; an unparsable one refuses to start (C9/P7). */
+	if (pr->outer_port >= 0) {
+		struct rte_ether_addr src, dst;
+		const char *pm = getenv("R2DP_P4_OUTER_PEER_MAC");
+		int have_dst = 0;
+
+		memset(&dst, 0, sizeof(dst));
+		if (rte_eth_macaddr_get(pr->outer_port, &src) != 0)
+			memset(&src, 0, sizeof(src));
+		if (pm && *pm) {
+			if (rte_ether_unformat_addr(pm, &dst) != 0 ||
+			    rte_is_zero_ether_addr(&dst)) {
+				P4_LOG("R2DP_P4_OUTER_PEER_MAC=%s is not a usable MAC", pm);
+				return -EINVAL;
+			}
+			have_dst = 1;
+		} else {
+			P4_LOG("no R2DP_P4_OUTER_PEER_MAC: outer frames keep a zero "
+			       "destination MAC (C9/P7)");
+		}
+		for (uint32_t s = 0; s < pr->n_inst &&
+		     (have_dst || !rte_is_zero_ether_addr(&src)); s++) {
+			struct rte_swx_table_entry en;
+			int rid = p4_table_action_id(pr->inst[s].p, pr->inst[s].tid_nhop, 0);
+			uint8_t k0[4] = { 0, 0, 0, 0 };
+			uint8_t ab[18];
+			if (rid < 0) {
+				P4_LOG("slice %u outer-hop action lookup failed", s);
+				return -EIO;
+			}
+			memset(&en, 0, sizeof(en));
+			memset(ab, 0, sizeof(ab));
+			memcpy(&ab[0], dst.addr_bytes, RTE_ETHER_ADDR_LEN);
+			memcpy(&ab[6], src.addr_bytes, RTE_ETHER_ADDR_LEN);
+			ab[12] = 0x08; ab[13] = 0x00;  /* port_id=0 -> outer */
+			en.action_id = (uint64_t)rid;
+			en.action_data = ab;
+			en.key = k0;
+			if (rte_swx_ctl_pipeline_table_entry_add(pr->inst[s].ctl,
+				 "next_hop_table_0", &en) ||
+			    rte_swx_ctl_pipeline_commit(pr->inst[s].ctl, 1)) {
+				P4_LOG("slice %u outer-hop MAC program failed", s);
+				return -EIO;
+			}
+		}
+	}
+
 	/* Live path: start the single RX distributor (bench mode skips this
 	 * because its workers self-inject and p4_io_init returns without
 	 * legs).  One RX thread reads both legs and hashes each frame to a
