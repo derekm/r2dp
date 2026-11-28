@@ -49,6 +49,34 @@ c sp-add dir=out action=protect src=10.0.0.0/24 dst=10.0.1.0/24 tsrc=192.0.2.1 t
 sleep 1
 grep -q "slice 1 is not the outbound owner: PROTECT -> DISCARD" "$LOG" \
 	&& ok "only slice 0 encrypts for the SA" || bad "slice 1 bound to the outbound SA"
+
+# Resilience (audit P0-B): a large window follows the same rule as 64;
+# refused requests leave no state; a duplicate ADD fails without touching
+# the live SA; delete + re-add (rekey shape) keeps the rest; the
+# forwarder shuts down cleanly on SIGTERM.
+cnt() { "$CTL" "$S" count 2>/dev/null; }
+n0=$(cnt)
+if c sa-add dir=in spi=0x3004 src=203.0.113.1 dst=192.0.2.1 enc=aes-gcm-16 key=$K wsize=1024; then
+	[ "$HAVE_REPLAY" = 1 ] && ok "window 1024 installed (patched extern)" || bad "window 1024 accepted without a replay-capable extern"
+else
+	[ "$HAVE_REPLAY" = 1 ] && bad "window 1024 refused on a replay-capable extern" || ok "window 1024 refused (stock extern)"
+fi
+n1=$(cnt)
+c sa-add dir=in spi=0x3005 src=203.0.113.1 dst=192.0.2.1 enc=aes-gcm-16 key=$K wsize=1
+[ "$(cnt)" = "$n1" ] && ok "refused SA leaves no state" || bad "refused SA changed the SAD"
+c sa-add dir=out spi=0x2001 src=192.0.2.1 dst=203.0.113.1 enc=aes-gcm-16 key=$K \
+	&& bad "duplicate outbound SA accepted" || ok "duplicate outbound SA refused"
+"$CTL" "$S" dump-sa 2>/dev/null | grep -qi "0x0*2001\|spi=0x2001" \
+	&& ok "live outbound SA kept after the refused duplicate" || bad "outbound SA lost after a refused duplicate"
+c sa-del spi=0x3003 dst=192.0.2.1 && ok "inbound SA deleted" || bad "inbound SA delete failed"
+c sa-add dir=in spi=0x3006 src=203.0.113.1 dst=192.0.2.1 enc=aes-gcm-16 key=$K wsize=0 \
+	&& ok "replacement inbound SA installed" || bad "replacement inbound SA refused"
+[ "$(cnt)" = "$n1" ] && ok "delete + re-add keeps the SA count ($n1)" || bad "SA count $(cnt) after delete + re-add (want $n1)"
+kill -0 $pid 2>/dev/null && ok "forwarder alive after refusals (n0=$n0)" || bad "forwarder died"
+kill -TERM $pid 2>/dev/null
+for i in $(seq 1 20); do kill -0 $pid 2>/dev/null || break; sleep 0.5; done
+if kill -0 $pid 2>/dev/null; then bad "forwarder ignored SIGTERM"; kill -9 $pid
+else wait $pid; r=$?; [ $r = 0 ] && ok "clean shutdown on SIGTERM" || bad "shutdown rc=$r"; fi
 kill $pid 2>/dev/null; wait $pid 2>/dev/null
 [ $fails = 0 ] || { echo "--- forwarder log"; tail -40 "$LOG"; }
 rm -rf "$T"
