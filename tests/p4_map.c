@@ -138,6 +138,23 @@ main(void)
 		}
 		CHECK(ok, "a failed regarray write stops setup and names the entry");
 	}
+	{
+		uint8_t m[6];
+		CHECK(p4_peer_mac(NULL, m) == 0 && p4_peer_mac("", m) == 0 &&
+		    m[0] == 0, "unset peer MAC: 0, fall back");
+		CHECK(p4_peer_mac("02:00:5e:10:00:01", m) == 1 && m[0] == 2 &&
+		    m[5] == 1, "unicast peer MAC parsed");
+		CHECK(p4_peer_mac("00:00:00:00:00:00", m) == -EINVAL &&
+		    p4_peer_mac("01:00:5e:00:00:01", m) == -EINVAL &&
+		    p4_peer_mac("ff:ff:ff:ff:ff:ff", m) == -EINVAL,
+		    "zero / group / broadcast peer MAC refused");
+		CHECK(p4_peer_mac("02:00:5e:10:00", m) == -EINVAL &&
+		    p4_peer_mac("02:00:5e:10:00:01:02", m) == -EINVAL &&
+		    p4_peer_mac("02:00:5e:10:00:0g", m) == -EINVAL &&
+		    p4_peer_mac("2:0:5e:10:0:1", m) == -EINVAL &&
+		    p4_peer_mac(" 2:00:5e:10:00:01", m) == -EINVAL,
+		    "malformed peer MAC refused");
+	}
 	if (fails) { printf("p4_map: %d failures\n", fails); return 1; }
 	puts("p4_map: OK");
 	return 0;

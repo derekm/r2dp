@@ -1581,6 +1581,20 @@ static int p4_start(struct fwd_dp *dp)
 	 * our_inner_mac.  Update every slice. */
 	if (pr->inner_port >= 0) {
 		int mac_is_zero = 1;
+		uint8_t idst[RTE_ETHER_ADDR_LEN];
+		const char *im = getenv("R2DP_P4_INNER_PEER_MAC");
+		int have_idst = p4_peer_mac(im, idst);
+
+		/* P7: the inner next hop's destination is the configured inner
+		 * peer/gateway when given ($R2DP_P4_INNER_PEER_MAC), else the
+		 * inner port's own MAC (a host on the tap accepts it).  A bad
+		 * value refuses start rather than misaddressing plaintext. */
+		if (have_idst < 0) {
+			P4_LOG("R2DP_P4_INNER_PEER_MAC=%s is not a unicast MAC", im);
+			return -EINVAL;
+		}
+		if (!have_idst)
+			memcpy(idst, pr->our_inner_mac, RTE_ETHER_ADDR_LEN);
 		for (int i = 0; i < RTE_ETHER_ADDR_LEN; i++)
 			mac_is_zero &= pr->our_inner_mac[i] == 0;
 		if (mac_is_zero)
@@ -1597,7 +1611,7 @@ static int p4_start(struct fwd_dp *dp)
 			}
 			memset(&en, 0, sizeof(en));
 			memset(ab, 0, sizeof(ab));
-			memcpy(&ab[0], pr->our_inner_mac, RTE_ETHER_ADDR_LEN); /* dst */
+			memcpy(&ab[0], idst, RTE_ETHER_ADDR_LEN);              /* dst */
 			memcpy(&ab[6], pr->our_inner_mac, RTE_ETHER_ADDR_LEN); /* src */
 			ab[12] = 0x08; ab[13] = 0x00;
 			ab[14] = 0x01;                 /* port_id=1 -> inner */
@@ -1626,14 +1640,12 @@ static int p4_start(struct fwd_dp *dp)
 		memset(&dst, 0, sizeof(dst));
 		if (rte_eth_macaddr_get(pr->outer_port, &src) != 0)
 			memset(&src, 0, sizeof(src));
-		if (pm && *pm) {
-			if (rte_ether_unformat_addr(pm, &dst) != 0 ||
-			    rte_is_zero_ether_addr(&dst)) {
-				P4_LOG("R2DP_P4_OUTER_PEER_MAC=%s is not a usable MAC", pm);
-				return -EINVAL;
-			}
-			have_dst = 1;
-		} else {
+		have_dst = p4_peer_mac(pm, dst.addr_bytes);
+		if (have_dst < 0) {
+			P4_LOG("R2DP_P4_OUTER_PEER_MAC=%s is not a unicast MAC", pm);
+			return -EINVAL;
+		}
+		if (!have_dst) {
 			P4_LOG("no R2DP_P4_OUTER_PEER_MAC: outer frames keep a zero "
 			       "destination MAC (C9/P7)");
 		}

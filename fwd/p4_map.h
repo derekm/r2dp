@@ -12,6 +12,7 @@
 #include <errno.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
 
 /* r2dp window semantics (both backends): a window of w accepts a sequence
@@ -180,6 +181,37 @@ p4_regs_program(int (*wr)(void *ctx, const char *name, uint32_t idx,
 		}
 	}
 	return 0;
+}
+
+/* Peer MAC from a configuration string (R2DP_P4_INNER_PEER_MAC /
+ * R2DP_P4_OUTER_PEER_MAC, P7/C9).  Unset or empty -> 0 (out zeroed);
+ * exactly "xx:xx:xx:xx:xx:xx" naming a unicast, nonzero address -> 1;
+ * anything else -> -EINVAL, so a typo refuses start instead of sending
+ * frames to a wrong, zero or group address. */
+static inline int
+p4_peer_mac(const char *s, uint8_t out[6])
+{
+	unsigned int b[6];
+	int n = -1, nz = 0;
+
+	memset(out, 0, 6);
+	if (!s || !*s)
+		return 0;
+	if (sscanf(s, "%2x:%2x:%2x:%2x:%2x:%2x%n",
+		   &b[0], &b[1], &b[2], &b[3], &b[4], &b[5], &n) != 6 ||
+	    n != 17 || s[n] != '\0')
+		return -EINVAL;
+	for (int i = 0; i < 6; i++) {
+		if (s[3 * i] == ' ' || s[3 * i] == '+' || s[3 * i] == '-' ||
+		    s[3 * i + 1] == ' ')
+			return -EINVAL;
+		nz |= b[i] != 0;
+	}
+	if (!nz || (b[0] & 1))
+		return -EINVAL;
+	for (int i = 0; i < 6; i++)
+		out[i] = (uint8_t)b[i];
+	return 1;
 }
 
 #endif
