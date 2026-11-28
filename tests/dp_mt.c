@@ -22,6 +22,19 @@
 #include "lc_sync.h"
 #include "dpdk_int.h"
 
+/* ThreadSanitizer build: GCC defines __SANITIZE_THREAD__, clang (the CI
+ * tsan job) answers __has_feature(thread_sanitizer) */
+#if defined(__SANITIZE_THREAD__)
+#define R2DP_TSAN 1
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define R2DP_TSAN 1
+#endif
+#endif
+#ifndef R2DP_TSAN
+#define R2DP_TSAN 0
+#endif
+
 #define NW     3
 #define NT     12
 #define ROUNDS 8
@@ -628,7 +641,7 @@ main(void)
 	 * replace (dpd_sp_add) exactly as for a MIGRATE, so the report is about
 	 * the snapshot grace period itself (open: see the fix ledger), not the
 	 * move.  R2DP_MT_MIGRATE_TSAN=1 runs it anyway. */
-#if defined(__SANITIZE_THREAD__)
+#if R2DP_TSAN
 	if (getenv("R2DP_MT_MIGRATE_TSAN"))
 		t_migrate_mt(all, nall);
 	else
