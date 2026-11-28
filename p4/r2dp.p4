@@ -129,6 +129,14 @@ parser MainParserImpl(packet_in pkt, out headers_t hdrs, inout metadata_t meta,
     ipsec_status status;
 
     state start {
+        /* The SWX target does not clear metadata between packets (rx only
+         * resets header validity), so every per-packet decision field is
+         * reset here; otherwise one packet's bypass / decrypt_ok / parse
+         * flags would steer the next packet on the same worker. */
+        meta.next_hop_id = 0;
+        meta.bypass = 0;
+        meta.nat_marker = 0;
+        meta.is_esp = 0;
         from_ipsec = ipsec.from_ipsec(status);
         transition select(from_ipsec) {
             true   : parse_ipv4;       /* post-decrypt inner packet */

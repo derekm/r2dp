@@ -87,6 +87,7 @@ struct metadata_t {
 	bit<32> pna_main_input_metadata_input_port
 	bit<32> local_metadata_next_hop_id
 	bit<32> local_metadata_bypass
+	bit<32> local_metadata_nat_marker
 	bit<32> local_metadata_is_esp
 	bit<32> pna_main_output_metadata_output_port
 	bit<32> MainControlImpl_inbound_table_ipv4_dst_addr
@@ -276,6 +277,10 @@ table inbound_spd_table {
 apply {
 	rx m.pna_main_input_metadata_input_port
 	regrd m.pna_main_input_metadata_direction direction m.pna_main_input_metadata_input_port
+	mov m.local_metadata_next_hop_id 0x0
+	mov m.local_metadata_bypass 0x0
+	mov m.local_metadata_nat_marker 0x0
+	mov m.local_metadata_is_esp 0x0
 	mov m.MainParserT_parser_status 0x0
 	regrd m.ipsec_port_inbound ipsec_port_in_inbound 0x0
 	regrd m.ipsec_port_outbound ipsec_port_in_outbound 0x0
@@ -301,7 +306,8 @@ apply {
 	jmpeq MAINPARSERIMPL_NAT_DEMUX h.udp.dst_port 0x1194
 	jmp MAINPARSERIMPL_ACCEPT
 	MAINPARSERIMPL_NAT_DEMUX :	lookahead h.MainParserT_parser_lookahead_0
-	jmpeq MAINPARSERIMPL_ACCEPT h.MainParserT_parser_lookahead_0.f 0x0
+	mov m.local_metadata_nat_marker h.MainParserT_parser_lookahead_0.f
+	jmpeq MAINPARSERIMPL_ACCEPT m.local_metadata_nat_marker 0x0
 	MAINPARSERIMPL_SET_ESP :	mov m.local_metadata_is_esp 0x1
 	extract h.esp
 	jmp MAINPARSERIMPL_ACCEPT

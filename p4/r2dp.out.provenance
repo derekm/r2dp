@@ -1,4 +1,4 @@
 # p4/r2dp.out is generated: contrib/p4c/regen-spec.sh (do not edit by hand)
 compiler: p4c-dpdk --arch pna (p4c v1.2.5.19, commit 4928d8b3fd82dff723a2ad53383e9f252ca80d40)
-source: p4/r2dp.p4 sha256 24dfc79b5122f67488c893dc1779809b66766d73023091579a939099debd95e7
-spec: p4/r2dp.out sha256 87e453a2012e022c871e3f9900fb7b541d306b8a5727ea66200eca70ab499489
+source: p4/r2dp.p4 sha256 168ac5f2ac3d511aa277d136a98fb2c651a5e14168c0faefcc5666c0a703731b
+spec: p4/r2dp.out sha256 b3406774491cb8ab68f5d19d4734cdc47c5ea1c0ad67e046709a733a0399fbdf
