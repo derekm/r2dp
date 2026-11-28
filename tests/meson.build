@@ -8,6 +8,10 @@ test('test_proto',
 
 # p4_map: ctl -> SWX extern parameter mapping (pure, every build)
 test('p4_map', executable('p4_map', 'p4_map.c'))
+# p4_spec_check: how p4c-dpdk lowered the program's safety decisions
+# (per-packet metadata reset, IHL/fragment gates, post-decrypt authz)
+test('p4_spec_check', find_program('p4_spec_check.sh'),
+  args: [meson.project_source_root() / 'p4' / 'r2dp.out'])
 
 # test_mock and shim_contract both spawn r2dp-mockfwd on a temp socket.
 test('test_mock',

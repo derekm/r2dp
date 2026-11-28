@@ -89,6 +89,12 @@ backend with `-Denable_p4=enabled`.
   BYPASS; `10/8` inner routing).
 - First-spec limits all resolved: IKE/ARP clear-forward, NAT-T zero-marker
   demux, bad-ICV drop at the extern, and the SPD prefix/ANY limit above.
+- Decrypted traffic is default-deny: it leaves on the inner leg (next hop 1,
+  never the routing table) only if its `(protocol, src, dst)` matches an IN
+  or FWD PROTECT policy (`decrypt_spd_table`).  The extern does not report
+  which SA decrypted a packet, so the check is against all IN/FWD PROTECT
+  policies, not the decrypting SA's own.  An inbound SA with no IN/FWD
+  PROTECT policy therefore forwards nothing.
 
 **Measured throughput** (`bench/p4_bench.sh`, i5-6500T 4-core,
 `crypto_openssl0`, 64B): ~132K pps through the shared net_tap.  Which stage

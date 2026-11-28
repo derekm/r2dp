@@ -119,6 +119,7 @@ struct metadata_t {
     bit<32> l4_unparsed;/* 1 = IHL != 5 or a non-first fragment: the bytes
                          * after the 20-byte IPv4 header are NOT an L4
                          * header, so no UDP/ESP field was read (P9) */
+    bit<32> decrypt_ok;/* 1 = decrypted inner matched an IN PROTECT (P3) */
     bit<32> ip_malformed;/* 1 = IPv4 IHL < 5 (P9) */
 }
 
@@ -141,6 +142,7 @@ parser MainParserImpl(packet_in pkt, out headers_t hdrs, inout metadata_t meta,
         meta.nat_marker = 0;
         meta.is_esp = 0;
         meta.l4_unparsed = 0;
+        meta.decrypt_ok = 0;
         meta.ip_malformed = 0;
         from_ipsec = ipsec.from_ipsec(status);
         transition select(from_ipsec) {
@@ -379,6 +381,28 @@ control MainControlImpl(inout headers_t hdrs, inout metadata_t meta,
         const default_action = spd_bypass;
     }
 
+    /* Post-decrypt inner-selector authorisation (P3, RFC 4301 s5.2):
+     * a successfully decrypted inner packet is forwarded only if its
+     * (proto, src, dst) matches an IN PROTECT policy; everything else --
+     * no IN policy, a BYPASS/DISCARD policy, or no match -- is dropped
+     * (const default).  Programmed by fwd/dp_p4.c p4_inspd_bind from the
+     * same IN policies and key image as inbound_spd_table.  The extern
+     * does not hand the decrypting SA back to the pipeline, so this binds
+     * the inner selector to the set of IN PROTECT policies, not to the
+     * one SA that decrypted the packet. */
+    action decrypt_permit() {
+        meta.decrypt_ok = 1;
+    }
+    table decrypt_spd_table {
+        key = {
+            hdrs.ipv4.protocol : ternary;
+            hdrs.ipv4.src_addr : ternary;
+            hdrs.ipv4.dst_addr : ternary;
+        }
+        actions = { decrypt_permit; drop; }
+        const default_action = drop;
+    }
+
     apply {
         /* Classified in the parser: p4c-dpdk v1.2.5.19 lowers an
          * `ihl < 5` test here to an unconditional drop of every IPv4
@@ -436,10 +460,16 @@ control MainControlImpl(inout headers_t hdrs, inout metadata_t meta,
                     }
                 }
             } else {
-                // Post-decrypt: the plaintext inner exits on the inner net.
+                // Post-decrypt: the plaintext inner exits on the inner leg
+                // only (P7: never the routing table, whose default is the
+                // outer leg), and only when an IN PROTECT policy
+                // authorises its selector (P3, default deny).
                 if (status == ipsec_status.IPSEC_SUCCESS) {
-                    routing_table.apply();
-                    next_hop_table.apply();
+                    decrypt_spd_table.apply();
+                    if (meta.decrypt_ok == 1) {
+                        meta.next_hop_id = 1;   /* inner leg */
+                        next_hop_table.apply();
+                    }
                 } else {
                     drop_packet();       /* crypto / replay failure */
                 }

@@ -50,6 +50,23 @@ sleep 1
 grep -q "slice 1 is not the outbound owner: PROTECT -> DISCARD" "$LOG" \
 	&& ok "only slice 0 encrypts for the SA" || bad "slice 1 bound to the outbound SA"
 
+# P3: IN and FWD policies program the post-decrypt inner-selector check
+# (default deny); IN and FWD for one selector share its row, so deleting
+# one keeps it for the other; an unknown direction is refused, not
+# acknowledged and ignored.
+c sp-add dir=in action=protect src=10.0.1.0/24 dst=10.0.0.0/24 tsrc=203.0.113.1 tdst=192.0.2.1 \
+	&& ok "IN PROTECT installed" || bad "IN PROTECT refused"
+c sp-add dir=fwd action=protect src=10.0.1.0/24 dst=10.0.0.0/24 tsrc=203.0.113.1 tdst=192.0.2.1 \
+	&& ok "FWD PROTECT installed" || bad "FWD PROTECT refused"
+c sp-del dir=in src=10.0.1.0/24 dst=10.0.0.0/24 \
+	&& ok "IN PROTECT deleted" || bad "IN PROTECT delete failed"
+grep -q "decrypt_spd row kept as permit" "$LOG" \
+	&& ok "decrypt row kept for the surviving FWD policy" || bad "decrypt row not kept for FWD"
+c sp-del dir=fwd src=10.0.1.0/24 dst=10.0.0.0/24 \
+	&& ok "FWD PROTECT deleted" || bad "FWD PROTECT delete failed"
+c sp-add dir=in action=bypass src=10.0.2.0/24 dst=10.0.0.0/24 \
+	&& ok "IN BYPASS installed" || bad "IN BYPASS refused"
+
 # Resilience (audit P0-B): a large window follows the same rule as 64;
 # refused requests leave no state; a duplicate ADD fails without touching
 # the live SA; delete + re-add (rekey shape) keeps the rest; the

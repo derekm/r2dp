@@ -175,6 +175,7 @@ struct p4_inst {
 	uint32_t tid_routing;/* routing_table   (LPM)            */
 	uint32_t tid_nhop;   /* next_hop_table  (egress)         */
 	uint32_t tid_inspd;  /* inbound_spd_table (RFC 4301 drop) */
+	uint32_t tid_decspd; /* decrypt_spd_table (post-decrypt, P3) */
 };
 
 struct p4_priv {
@@ -1349,11 +1350,13 @@ static int p4_start(struct fwd_dp *dp)
 			int rt = p4_table_id_by_name(pr->inst[s].p, "routing_table");
 			int nh = p4_table_id_by_name(pr->inst[s].p, "next_hop_table");
 			int is = p4_table_id_by_name(pr->inst[s].p, "inbound_spd_table");
+			int ds = p4_table_id_by_name(pr->inst[s].p, "decrypt_spd_table");
 
-			if (ib < 0 || ob < 0 || rt < 0 || nh < 0 || is < 0) {
+			if (ib < 0 || ob < 0 || rt < 0 || nh < 0 || is < 0 ||
+			    ds < 0) {
 				P4_LOG("slice %u table id resolve: inbt=%d outbt=%d "
-				       "routing=%d nhop=%d inspd=%d",
-				       s, ib, ob, rt, nh, is);
+				       "routing=%d nhop=%d inspd=%d decspd=%d",
+				       s, ib, ob, rt, nh, is, ds);
 				return -EIO;
 			}
 			pr->inst[s].tid_inbt    = (uint32_t)ib;
@@ -1361,6 +1364,7 @@ static int p4_start(struct fwd_dp *dp)
 			pr->inst[s].tid_routing = (uint32_t)rt;
 			pr->inst[s].tid_nhop    = (uint32_t)nh;
 			pr->inst[s].tid_inspd   = (uint32_t)is;
+			pr->inst[s].tid_decspd  = (uint32_t)ds;
 		}
 
 		/* ipsec extern instance the spec's ipsec_enable/protect actions
@@ -1487,9 +1491,11 @@ static int p4_start(struct fwd_dp *dp)
 			}
 		}
 
-		/* Decrypt egress 10/8 -> next_hop 1 (inner). See single-instance
-		 * comment: fail-closed, a missing entry is a plaintext leak on
-		 * the outer wire for decrypted 10/8 frames. */
+		/* Clear-forward route 10/8 -> next_hop 1 (inner) for bypassed
+		 * (non-ESP) traffic.  Decrypted traffic no longer uses the
+		 * routing table: the program sends it to next hop 1 only after
+		 * decrypt_spd_table authorises it (P3/P7), so this lab route can
+		 * no longer send plaintext out the outer leg. */
 		{
 			struct rte_swx_table_entry en;
 			int rid = p4_table_action_id(pr->inst[s].p, pr->inst[s].tid_routing, 0);
@@ -2382,6 +2388,59 @@ static int p4_spd_bind(struct p4_priv *pr, struct p4_pol *p)
  * action indices come from the compiled spec: { ipsec_require;
  * spd_bypass_1; drop_4; } -> 0 = ipsec_require (drop), 1 = spd_bypass.
  * Same all-or-nothing multi-slice + abort discipline as p4_spd_bind. */
+/* Schedule (no commit) one wildcard row, replacing a same-key row. */
+static int p4_wc_put(struct p4_priv *pr, unsigned s, const char *tname,
+		     uint32_t tid, uint32_t aidx, struct rte_swx_table_entry *ent)
+{
+	int a = p4_table_action_id(pr->inst[s].p, tid, aidx);
+	int rc;
+
+	if (a < 0)
+		return a;
+	ent->action_id = (uint64_t)a;
+	rc = rte_swx_ctl_pipeline_table_entry_add(pr->inst[s].ctl, tname, ent);
+	if (rc == -EEXIST) {
+		(void)rte_swx_ctl_pipeline_table_entry_delete(pr->inst[s].ctl,
+							       tname, ent);
+		rc = rte_swx_ctl_pipeline_table_entry_add(pr->inst[s].ctl,
+							  tname, ent);
+	}
+	return rc;
+}
+
+/* Another live IN/FWD policy (not `self`) shares `sp`'s decrypt_spd row.
+ * Returns 2 if one of them is PROTECT, 1 if only non-PROTECT ones do, 0 if
+ * none: IN and FWD policies for one selector (spmd installs both) name the
+ * same row, so the row is permit while ANY of them is PROTECT. */
+static int p4_decrypt_row_others(const struct p4_priv *pr,
+				 const struct p4_pol *self,
+				 const struct r2dp_sp *sp)
+{
+	int r = 0;
+
+	for (int i = 0; i < P4_SP_MAX; i++) {
+		const struct p4_pol *q = &pr->spd[i];
+		struct r2dp_sp a;
+
+		if (q == self || !q->in_use ||
+		    (q->sp.dir != R2DP_DIR_IN && q->sp.dir != R2DP_DIR_FWD))
+			continue;
+		a = q->sp;
+		a.dir = sp->dir;
+		if (!p4_pol_row_conflicts(&a, sp))
+			continue;
+		if (q->sp.action == R2DP_ACT_PROTECT)
+			return 2;
+		r = 1;
+	}
+	return r;
+}
+
+/* The same IN policy also programs decrypt_spd_table, the post-decrypt
+ * inner-selector check (P3, default deny): { decrypt_permit; drop; } ->
+ * 0 = permit (IN PROTECT only), 1 = drop (BYPASS / DISCARD).  Both rows are
+ * scheduled on every slice before any commit, so a slice never publishes
+ * one table's half of a policy without the other. */
 static int p4_inspd_bind(struct p4_priv *pr, struct p4_pol *p)
 {
 	struct r2dp_sp *sp = &p->sp;
@@ -2408,25 +2467,26 @@ static int p4_inspd_bind(struct p4_priv *pr, struct p4_pol *p)
 	ent.key_mask = mask;
 	ent.key_priority = p4_spd_prio(sp);
 
+	/* FWD policies (decrypted traffic routed through this gateway) only
+	 * authorise decrypted inner selectors; the clear-frame table stays
+	 * IN-only so an IN and a FWD policy never alias one clear row. */
 	for (unsigned s = 0; s < pr->n_inst; s++) {
-		ent.action_id = (uint64_t)p4_table_action_id(
-			pr->inst[s].p, pr->inst[s].tid_inspd, aidx);
-		rc = rte_swx_ctl_pipeline_table_entry_add(pr->inst[s].ctl,
-					       "inbound_spd_table", &ent);
-		if (rc == -EEXIST) {
-			(void)rte_swx_ctl_pipeline_table_entry_delete(
-				pr->inst[s].ctl, "inbound_spd_table", &ent);
-			rc = rte_swx_ctl_pipeline_table_entry_add(
-				pr->inst[s].ctl, "inbound_spd_table", &ent);
-			if (rc)
-				rte_swx_ctl_pipeline_abort(pr->inst[s].ctl);
-		}
+		uint32_t daidx = (sp->action == R2DP_ACT_PROTECT ||
+			p4_decrypt_row_others(pr, p, sp) == 2) ? 0u : 1u;
+
+		rc = sp->dir == R2DP_DIR_IN ?
+			p4_wc_put(pr, s, "inbound_spd_table",
+				  pr->inst[s].tid_inspd, aidx, &ent) : 0;
+		if (!rc)
+			rc = p4_wc_put(pr, s, "decrypt_spd_table",
+				       pr->inst[s].tid_decspd, daidx, &ent);
 		if (rc) {
 			for (unsigned u = 0; u < pr->n_inst; u++)
 				if (pr->inst[u].ctl)
 					rte_swx_ctl_pipeline_abort(
 						pr->inst[u].ctl);
-			P4_LOG("slice %u inbound_spd entry add %d", s, rc);
+			P4_LOG("slice %u inbound_spd/decrypt_spd entry add %d",
+			       s, rc);
 			return rc;
 		}
 		P4_LOG("slice %u IN BIND sel=%08x/%08x proto=%u action=%u "
@@ -2490,10 +2550,10 @@ static int p4_sp_del(struct fwd_dp *dp, const struct r2dp_sp *sp)
 
 	p = p4_pol_find(pr, sp);
 	if (!p) {
-		/* A non-OUT policy is never stored here (p4_sp_add returns 0
-		 * for IN/FWD without keeping it), so deleting it is a no-op
-		 * success -- NOT -ENOENT, which would make ctl keep its entry
-		 * forever (it refuses to drop what the dataplane still owns). */
+		/* An IN/FWD policy we do not hold (e.g. one ctl kept from
+		 * before a restart) has no row to withdraw: report success,
+		 * NOT -ENOENT, which would make ctl keep its entry forever (it
+		 * refuses to drop what the dataplane still owns). */
 		if (sp->dir != R2DP_DIR_OUT)
 			return 0;
 		return -ENOENT;
@@ -2522,9 +2582,27 @@ static int p4_sp_del(struct fwd_dp *dp, const struct r2dp_sp *sp)
 		 * slices 0..k-1 would otherwise commit later and drop the
 		 * selector to bypass -- the delayed fail-open).  No delete is
 		 * published until every slice has accepted the schedule. */
+		int others = p->sp.dir == R2DP_DIR_OUT ? 0 :
+			p4_decrypt_row_others(pr, p, &p->sp);
+		if (others)
+			P4_LOG("SP slid=%u del: decrypt_spd row kept as %s for "
+			       "a surviving IN/FWD policy", p->sp.slid,
+			       others == 2 ? "permit" : "drop");
 		for (s = 0; s < pr->n_inst; s++) {
-			rc = rte_swx_ctl_pipeline_table_entry_delete(pr->inst[s].ctl,
-				     tname, &ent);
+			rc = p->sp.dir == R2DP_DIR_FWD ? 0 :
+				rte_swx_ctl_pipeline_table_entry_delete(
+					pr->inst[s].ctl, tname, &ent);
+			/* An IN/FWD policy owns a decrypt_spd_table row (P3).
+			 * If another IN/FWD policy names the same row, rewrite
+			 * it to what the survivors need instead of deleting. */
+			if (!rc && p->sp.dir != R2DP_DIR_OUT)
+				rc = others ?
+					p4_wc_put(pr, s, "decrypt_spd_table",
+						  pr->inst[s].tid_decspd,
+						  others == 2 ? 0u : 1u, &ent) :
+					rte_swx_ctl_pipeline_table_entry_delete(
+						pr->inst[s].ctl,
+						"decrypt_spd_table", &ent);
 			if (rc) {
 				for (unsigned u = 0; u < pr->n_inst; u++)
 					if (pr->inst[u].ctl)
@@ -2572,8 +2650,9 @@ static int p4_sp_add(struct fwd_dp *dp, struct r2dp_sp *sp)
 	 * drive outbound_table (encrypt/bypass), IN policies drive
 	 * inbound_spd_table (RFC 4301 fail-closed: a clear frame matching
 	 * an inbound PROTECT/DISCARD policy is dropped, not forwarded). */
-	if (sp->dir != R2DP_DIR_OUT && sp->dir != R2DP_DIR_IN)
-		return 0;
+	if (sp->dir != R2DP_DIR_OUT && sp->dir != R2DP_DIR_IN &&
+	    sp->dir != R2DP_DIR_FWD)
+		return -EINVAL;
 	rc = p4_sp_supported(sp->sel_src.port, sp->sel_dst.port);
 	if (rc) {
 		P4_LOG("SP slid=%u refused: port selectors (%u, %u) are not "
@@ -2633,7 +2712,7 @@ static int p4_sp_add(struct fwd_dp *dp, struct r2dp_sp *sp)
 	if (sp->dir == R2DP_DIR_OUT)
 		rc = p4_spd_bind(pr, p);      /* outbound SPD: encrypt/bypass */
 	else
-		rc = p4_inspd_bind(pr, p);    /* inbound SPD: fail-closed drop */
+		rc = p4_inspd_bind(pr, p);    /* IN/FWD: clear drop + decrypt authz */
 	if (rc) {
 		if (was_live) {
 			p->sp = saved_sp;
