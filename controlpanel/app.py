@@ -5,26 +5,63 @@ A FastAPI app exposing the top-10 repetitive commands from the meta-branch
 workstream (lineage/agent/usage/site) as HTTP endpoints, with a static
 frontend served from ./public/.
 
-Security model (prototype): the server binds to 127.0.0.1 only (no LAN
-exposure).  Read-only commands run immediately; state-changing commands
-(branch create, push, generate, refresh, build) require `?confirm=1` and
-must not be pointed at a repo you don't expect.  No secrets are handled.
+Security model: the server binds to 127.0.0.1 only (no LAN exposure).
+Every request must carry a local Host (127.0.0.1:8123 / localhost:8123),
+which defeats DNS rebinding.  State-changing POSTs additionally need
+`?confirm=1`, a local (or absent) Origin, and the per-run token printed at
+startup in the `X-R2DP-Token` header, so a web page in the developer's
+browser cannot start a push or a build.  Refs are validated with
+`git check-ref-format --branch` and may not start with '-'.  Pushes only
+fast-forward branches that already exist on origin.
 
 Run:  python app.py  -> http://127.0.0.1:8123
 """
 import os
+import secrets
 import shlex
 import subprocess
 import sys
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, Query
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 REPO = Path(__file__).resolve().parent.parent  # repo root = one level up
 
 app = FastAPI(title="r2dp meta-branch control panel")
+
+PORT = int(os.environ.get("R2DP_CLICKOPS_PORT", "8123"))
+ALLOWED_HOSTS = {f"127.0.0.1:{PORT}", f"localhost:{PORT}"}
+ALLOWED_ORIGINS = {f"http://{h}" for h in ALLOWED_HOSTS}
+TOKEN = os.environ.get("R2DP_CLICKOPS_TOKEN") or secrets.token_urlsafe(32)
+print(f"r2dp control panel token: {TOKEN}", file=sys.stderr, flush=True)
+
+
+@app.middleware("http")
+async def local_only(request: Request, call_next):
+    if request.headers.get("host", "") not in ALLOWED_HOSTS:
+        return JSONResponse({"detail": "forbidden host"}, status_code=403)
+    if request.method not in ("GET", "HEAD", "OPTIONS"):
+        origin = request.headers.get("origin")
+        if origin is not None and origin not in ALLOWED_ORIGINS:
+            return JSONResponse({"detail": "forbidden origin"}, status_code=403)
+        tok = request.headers.get("x-r2dp-token", "")
+        if not secrets.compare_digest(tok.encode(), TOKEN.encode()):
+            return JSONResponse({"detail": "missing or bad X-R2DP-Token"},
+                                status_code=403)
+    return await call_next(request)
+
+
+def check_ref(name: str, what: str = "branch") -> str:
+    """Refuse refs git could parse as options or that are not valid names."""
+    if not name or name.startswith("-"):
+        raise HTTPException(400, f"invalid {what} name")
+    r = subprocess.run(["git", "check-ref-format", "--branch", name],
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        raise HTTPException(400, f"invalid {what} name")
+    return name
 
 
 def git(*args):
@@ -64,6 +101,7 @@ def branches():
 
 @app.get("/api/branch/{branch}/log")
 def branch_log(branch: str, n: int = Query(20, ge=1, le=120)):
+    check_ref(branch)
     # '--' separates the revision from any path that could collide with the
     # branch name (e.g. branch `site` vs the `site/` directory).
     r = git("log", f"-{n}", "--format=%h|%ad|%an|%s", "--date=short", branch, "--")
@@ -79,6 +117,7 @@ def branch_log(branch: str, n: int = Query(20, ge=1, le=120)):
 
 @app.get("/api/branch/{branch}/tree")
 def branch_tree(branch: str):
+    check_ref(branch)
     r = git("ls-tree", "--name-only", branch, "--")
     if not r["ok"]:
         raise HTTPException(404, r["err"].strip() or f"no such branch {branch}")
@@ -87,6 +126,9 @@ def branch_tree(branch: str):
 
 @app.get("/api/branch/{branch}/file")
 def branch_file(branch: str, path: str):
+    check_ref(branch)
+    if path.startswith("-"):
+        raise HTTPException(400, "invalid path")
     r = git("show", f"{branch}:{path}")
     if not r["ok"]:
         raise HTTPException(404, r["err"].strip() or "path not found")
@@ -120,7 +162,8 @@ def refresh_usage(confirm: bool = Query(False)):
     # user messages (encrypted bodies, key via env if present)
     env = dict(os.environ)
     kf = os.environ.get("R2DP_LEDGER_KEYFILE") or os.path.join(
-        os.path.expandvars("%LOCALAPPDATA%"), "hermes", "r2dp_ledger.key")
+        os.environ.get("XDG_CONFIG_HOME", os.path.join(str(Path.home()), ".config")),
+        "hermes", "r2dp_ledger.key")
     if os.path.exists(kf):
         env["R2DP_LEDGER_KEYFILE"] = kf
     results["user_messages"] = py(REPO / "usage" / "user_messages.py")
@@ -138,20 +181,24 @@ def build_all(confirm: bool = Query(False)):
 @app.post("/api/branch/create")
 def branch_create(name: str, base: str = "main", confirm: bool = Query(False)):
     must_confirm(confirm, "branch-create")
-    if not name or "/" in name or " " in name:
+    check_ref(name)
+    check_ref(base, "base")
+    if "/" in name:
         raise HTTPException(400, "invalid branch name")
-    r = git("checkout", "-b", name, base)
+    r = git("checkout", "-b", name, base, "--")
     return {"ok": r["ok"], "out": r["out"], "err": r["err"]}
 
 
 @app.post("/api/push")
-def push(branch: str, upstream: bool = Query(False), confirm: bool = Query(False)):
+def push(branch: str, confirm: bool = Query(False)):
+    """Fast-forward an existing origin branch; never create or force."""
     must_confirm(confirm, "push")
-    args = ["push"]
-    if upstream:
-        args += ["-u"]
-    args += ["origin", branch]
-    r = git(*args)
+    check_ref(branch)
+    if not git("ls-remote", "--exit-code", "--heads", "origin",
+               f"refs/heads/{branch}")["ok"]:
+        raise HTTPException(400, f"origin has no branch {branch}; refusing to create one")
+    r = git("push", "origin",
+            f"refs/heads/{branch}:refs/heads/{branch}")
     return {"ok": r["ok"], "out": r["out"], "err": r["err"]}
 
 
@@ -161,8 +208,7 @@ def push(branch: str, upstream: bool = Query(False), confirm: bool = Query(False
 # throwaway checkout so the live worktree is never disturbed.
 # ====================================================================
 MAIN_WS = Path(os.environ.get("R2DP_CLICKOPS_WS", os.path.join(
-    str(Path.home() if os.name != "nt" else os.environ.get("TEMP", ".")),
-    "r2dp-clickops-ws")))
+    str(Path.home()), "r2dp-clickops-ws")))
 
 
 def _worktree_main():
@@ -190,11 +236,11 @@ def _ensure_ws():
 def clickops(argv, ws, timeout=60):
     """Run a full argv in the ClickOps worktree; return {ok,out,err}.
     Resolves the tool via shutil.which (searching PATH plus the active Python
-    venv's Scripts dir, where meson/ninja live when pip-installed)."""
+    venv's bin dir, where meson/ninja live when pip-installed)."""
     import shutil
     cmd = list(argv)
-    # include the venv Scripts dir in the search path for meson/ninja
-    venv_scripts = os.path.join(os.path.dirname(sys.executable), "Scripts")
+    # include the venv bin dir in the search path for meson/ninja
+    venv_scripts = os.path.dirname(sys.executable)
     search = [venv_scripts] + os.environ.get("PATH", "").split(os.pathsep)
     exe = shutil.which(cmd[0], path=os.pathsep.join(search)) or cmd[0]
     env = dict(os.environ)
@@ -312,4 +358,4 @@ app.mount("/", StaticFiles(directory=str(public_dir), html=True), name="public")
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run("app:app", host="127.0.0.1", port=8123, reload=False)
+    uvicorn.run("app:app", host="127.0.0.1", port=PORT, reload=False)

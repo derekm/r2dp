@@ -42,14 +42,24 @@
   <button class="tab" id="tab-main" onclick="showTab('main')">Main project</button>
 </nav>
 <div class="wrap" id="grid"></div>
-<footer>Local dev server only (127.0.0.1). State-changing actions require the confirm checkbox — prototype, not production auth.</footer>
+<footer>Local dev server only (127.0.0.1). State-changing actions need the confirm checkbox and the token the server prints at startup.</footer>
 
 <script>
 const BASE = "";
 let mutated = false;
 
+function token() {
+  let t = sessionStorage.getItem("r2dpToken");
+  if (!t) { t = prompt("Control panel token (printed by the server at startup):") || ""; sessionStorage.setItem("r2dpToken", t); }
+  return t;
+}
+
 async function api(path, opts) {
+  opts = opts || {};
+  if (opts.method && opts.method !== "GET")
+    opts.headers = Object.assign({}, opts.headers, {"X-R2DP-Token": token()});
   const r = await fetch(BASE + path, opts);
+  if (r.status === 403) sessionStorage.removeItem("r2dpToken");
   let j = {};
   try { j = await r.json(); } catch (e) {}
   if (!r.ok) throw new Error(j.detail || r.statusText || "request failed");
@@ -119,9 +129,9 @@ const cards = [
     controls:`<div class="grid"><label>Name</label><input id="c_n" placeholder="feat/x"><label>Base</label><input id="c_b" value="main"></div><div class="row"><label><input type="checkbox" id="c_confirm"> confirm</label></div>`,
     run: async el => { const j=await api("/api/branch/create?name="+encodeURIComponent(el.querySelector('#c_n').value)+"&base="+encodeURIComponent(el.querySelector('#c_b').value)+"&confirm="+(el.querySelector('#c_confirm').checked?1:0), {method:"POST"});
       return {ok:j.ok, text:j.out||j.err||""}; } },
-  { id:"push", title:"10 · Push branch", desc:"Push a branch to origin (optionally set upstream). Mutating.",
-    controls:`<div class="grid"><label>Branch</label><input id="p_b" value="main"></div><div class="row"><label><input type="checkbox" id="p_u"> -u upstream</label> <label><input type="checkbox" id="p_confirm"> confirm</label></div>`,
-    run: async el => { const j=await api("/api/push?branch="+encodeURIComponent(el.querySelector('#p_b').value)+"&upstream="+(el.querySelector('#p_u').checked?1:0)+"&confirm="+(el.querySelector('#p_confirm').checked?1:0), {method:"POST"});
+  { id:"push", title:"10 · Push branch", desc:"Fast-forward an existing origin branch (never creates or forces). Mutating.",
+    controls:`<div class="grid"><label>Branch</label><input id="p_b" value="main"></div><div class="row"><label><input type="checkbox" id="p_confirm"> confirm</label></div>`,
+    run: async el => { const j=await api("/api/push?branch="+encodeURIComponent(el.querySelector('#p_b').value)+"&confirm="+(el.querySelector('#p_confirm').checked?1:0), {method:"POST"});
       return {ok:j.ok, text:j.out||j.err||""}; } },
 ];
 
