@@ -88,6 +88,30 @@ jobs:
             meson test -C build-p4 p4_smoke -v | tee p4_smoke.log
           ! grep -q SKIP p4_smoke.log
 
+  # The checked-in SWX spec must be exactly what the pinned p4c-dpdk
+  # (contrib/p4c/build-p4c.sh, cached on that script) generates from
+  # p4/r2dp.p4, with its provenance (compiler commit, source/spec hashes).
+  p4c-spec:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake g++ bison flex libfl-dev libgmp-dev \
+            libboost-dev libboost-graph-dev libboost-iostreams-dev pkg-config python3
+      - name: Cache pinned p4c-dpdk
+        id: p4c
+        uses: actions/cache@v4
+        with:
+          path: ~/p4c-dpdk
+          key: p4c-dpdk-${{ runner.os }}-${{ hashFiles('contrib/p4c/build-p4c.sh') }}
+      - name: Build pinned p4c-dpdk
+        if: steps.p4c.outputs.cache-hit != 'true'
+        run: P4C_WORK=$RUNNER_TEMP/p4c-src contrib/p4c/build-p4c.sh ~/p4c-dpdk
+      - name: Regenerated spec matches the committed one
+        run: contrib/p4c/regen-spec.sh --check ~/p4c-dpdk
+
   # D11: the data plane (fwd/dp_dpdk.c, dp_gcm.c) and its known-answer test are
   # only compiled when DPDK is enabled, so the control-only builds above leave
   # the whole forwarding path CI-invisible.  This lane builds with libdpdk-dev

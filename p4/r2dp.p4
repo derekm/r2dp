@@ -25,7 +25,9 @@
 // rte_swx_ctl_* table entries + rte_swx_ipsec_sa_add), mapping fwd_dp_ops:
 // sa_add/sp_add/sa_del/sp_del/start/stop (see fwd/dp.h).
 //
-// Compile:  p4c-dpdk --arch pna r2dp.p4 -o r2dp.out   (NOT `p4c --target dpdk`:
+// Compile:  contrib/p4c/regen-spec.sh (pinned p4c-dpdk --arch pna; see
+//           p4/r2dp.out.provenance).  Do not hand-edit r2dp.out.
+//           Underneath: p4c-dpdk --arch pna r2dp.p4 -o r2dp.out (NOT `p4c --target dpdk`:
 // the p4c driver only registers dpdk-psa; use the standalone build/backends/
 // dpdk/p4c-dpdk binary, p4c-dpdk itself picks arch pna|psa).
 #include <core.p4>

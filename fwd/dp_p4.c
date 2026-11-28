@@ -18,12 +18,12 @@
  * encrypt/decrypt when a matched action writes ipsec_hdr.sa_id.
  *
  * The spec the compiler emits (p4/r2dp.out) defines:
- *   - inbound_table_0  key (ipv4.dst_addr, esp.spi) exact
+ *   - inbound_table  key (ipv4.dst_addr, esp.spi) exact
  *         -> ipsec_enable(sa_index) | ipsec_bypass | drop   (inbound SAD)
- *   - outbound_table_0 key (ipv4.src_addr, dst_addr, protocol) exact
+ *   - outbound_table key (ipv4.src_addr, dst_addr, protocol) exact
  *         -> ipsec_protect(sa_index) | spd_bypass | spd_discard | drop (SPD)
- *   - routing_table_0  key (ipv4.dst_addr) lpm  -> next_hop_id_set
- *   - next_hop_table_0 key (local_metadata.next_hop_id) -> next_hop_set
+ *   - routing_table  key (ipv4.dst_addr) lpm  -> next_hop_id_set
+ *   - next_hop_table key (local_metadata.next_hop_id) -> next_hop_set
  *
  * Entry key/action-data are SIZED from the table's rte_swx_ctl_table_info +
  * match-field info (the entry struct itself carries no key_size).
@@ -131,7 +131,7 @@ struct p4_sa {
 /* SPD policy mirror (keyed by selector): the control plane may install an OUT
  * PROTECT policy BEFORE its egress SA exists (spmd loads SPD at startup, then
  * GETSPI/SA_ADD), so sp_add must NOT refuse.  We keep the policy here and
- * (re)program outbound_table_0 from sa_add/sa_del as SAs bind/unbind. */
+ * (re)program outbound_table from sa_add/sa_del as SAs bind/unbind. */
 struct p4_pol {
 	int in_use;
 	struct r2dp_sp sp;               /* full policy (selector, tunnel) */
@@ -170,11 +170,11 @@ struct p4_inst {
 	 * tables in its own order (not source order), so hard-coded IDs are
 	 * wrong the moment a table is added or the source is reordered.  Resolve
 	 * each by name once per slice; every control-plane op uses these. */
-	uint32_t tid_inbt;   /* inbound_table_0   (SAD)            */
-	uint32_t tid_outbt;  /* outbound_table_0  (outbound SPD)   */
-	uint32_t tid_routing;/* routing_table_0   (LPM)            */
-	uint32_t tid_nhop;   /* next_hop_table_0  (egress)         */
-	uint32_t tid_inspd;  /* inbound_spd_table_0 (RFC 4301 drop) */
+	uint32_t tid_inbt;   /* inbound_table   (SAD)            */
+	uint32_t tid_outbt;  /* outbound_table  (outbound SPD)   */
+	uint32_t tid_routing;/* routing_table   (LPM)            */
+	uint32_t tid_nhop;   /* next_hop_table  (egress)         */
+	uint32_t tid_inspd;  /* inbound_spd_table (RFC 4301 drop) */
 };
 
 struct p4_priv {
@@ -310,7 +310,7 @@ static void *p4_worker(void *arg)
 				memset(&ibs, 0, sizeof(ibs));
 				ibs.n_pkts_action = iba;
 				if (rte_swx_ctl_pipeline_table_stats_read(it->p,
-					 "inbound_table_0", &ibs) == 0)
+					 "inbound_table", &ibs) == 0)
 					P4_LOG("ib: hit=%llu miss=%llu a0=%llu a1=%llu",
 					       (unsigned long long)ibs.n_pkts_hit,
 					       (unsigned long long)ibs.n_pkts_miss,
@@ -318,7 +318,7 @@ static void *p4_worker(void *arg)
 					       (unsigned long long)iba[1]);
 			}
 			if (rte_swx_ctl_pipeline_table_stats_read(it->p,
-				 "outbound_table_0", &ts1) == 0)
+				 "outbound_table", &ts1) == 0)
 				P4_LOG("pkt: out_rx=%lu in_rx=%lu out0=%lu out1=%lu "
 				       "| rings in0=%u in1=%u out0r=%u out1r=%u "
 				       "| ipsec ipin=%u ipout=%u "
@@ -1287,8 +1287,8 @@ static int p4_start(struct fwd_dp *dp)
 	 * slice 0.  Resolve the IDs by name (not hard-coded) so the cache is
 	 * correct regardless of p4c-dpdk's table emission order. */
 	{
-		int t0 = p4_table_id_by_name(pr->inst[0].p, "inbound_table_0");
-		int t1 = p4_table_id_by_name(pr->inst[0].p, "outbound_table_0");
+		int t0 = p4_table_id_by_name(pr->inst[0].p, "inbound_table");
+		int t1 = p4_table_id_by_name(pr->inst[0].p, "outbound_table");
 		if (t0 < 0 || t1 < 0) {
 			P4_LOG("key-size table id resolve inbt=%d outbt=%d", t0, t1);
 			return -EIO;
@@ -1344,11 +1344,11 @@ static int p4_start(struct fwd_dp *dp)
 			/* resolve into signed ints: the stored IDs are
 			 * unsigned, so a negative "not found" can only be
 			 * caught before it is assigned (COMMITS C3) */
-			int ib = p4_table_id_by_name(pr->inst[s].p, "inbound_table_0");
-			int ob = p4_table_id_by_name(pr->inst[s].p, "outbound_table_0");
-			int rt = p4_table_id_by_name(pr->inst[s].p, "routing_table_0");
-			int nh = p4_table_id_by_name(pr->inst[s].p, "next_hop_table_0");
-			int is = p4_table_id_by_name(pr->inst[s].p, "inbound_spd_table_0");
+			int ib = p4_table_id_by_name(pr->inst[s].p, "inbound_table");
+			int ob = p4_table_id_by_name(pr->inst[s].p, "outbound_table");
+			int rt = p4_table_id_by_name(pr->inst[s].p, "routing_table");
+			int nh = p4_table_id_by_name(pr->inst[s].p, "next_hop_table");
+			int is = p4_table_id_by_name(pr->inst[s].p, "inbound_spd_table");
 
 			if (ib < 0 || ob < 0 || rt < 0 || nh < 0 || is < 0) {
 				P4_LOG("slice %u table id resolve: inbt=%d outbt=%d "
@@ -1434,7 +1434,7 @@ static int p4_start(struct fwd_dp *dp)
 			en.action_data = ab;
 			en.key = k0;
 			if (rte_swx_ctl_pipeline_table_entry_add(pr->inst[s].ctl,
-				 "next_hop_table_0", &en)) {
+				 "next_hop_table", &en)) {
 				P4_LOG("slice %u next_hop id0 add failed", s);
 				return -EIO;
 			}
@@ -1442,7 +1442,7 @@ static int p4_start(struct fwd_dp *dp)
 			ab[16] = 0x00; ab[17] = 0x00;
 			en.key = k1;
 			if (rte_swx_ctl_pipeline_table_entry_add(pr->inst[s].ctl,
-				 "next_hop_table_0", &en)) {
+				 "next_hop_table", &en)) {
 				P4_LOG("slice %u next_hop id1 add failed", s);
 				return -EIO;
 			}
@@ -1470,14 +1470,14 @@ static int p4_start(struct fwd_dp *dp)
 			ab[0] = 0x01;
 			en.key = k2;
 			if (rte_swx_ctl_pipeline_table_entry_add(pr->inst[s].ctl,
-				"next_hop_table_0", &en)) {
+				"next_hop_table", &en)) {
 				P4_LOG("slice %u id2 preserve add failed", s);
 				return -EIO;
 			}
 			ab[0] = 0x00;
 			en.key = k3;
 			if (rte_swx_ctl_pipeline_table_entry_add(pr->inst[s].ctl,
-				"next_hop_table_0", &en)) {
+				"next_hop_table", &en)) {
 				P4_LOG("slice %u id3 preserve add failed", s);
 				return -EIO;
 			}
@@ -1506,7 +1506,7 @@ static int p4_start(struct fwd_dp *dp)
 			en.action_id = (uint64_t)rid;
 			en.action_data = rdata;
 			if (rte_swx_ctl_pipeline_table_entry_add(pr->inst[s].ctl,
-				 "routing_table_0", &en)) {
+				 "routing_table", &en)) {
 				P4_LOG("slice %u routing 10/8 add failed", s);
 				return -EIO;
 			}
@@ -1599,7 +1599,7 @@ static int p4_start(struct fwd_dp *dp)
 			en.action_data = ab;
 			en.key = k1;
 			if (rte_swx_ctl_pipeline_table_entry_add(pr->inst[s].ctl,
-				 "next_hop_table_0", &en) ||
+				 "next_hop_table", &en) ||
 			    rte_swx_ctl_pipeline_commit(pr->inst[s].ctl, 1)) {
 				/* Without it decrypted frames go to a zero MAC. */
 				P4_LOG("slice %u inner-hop MAC program failed", s);
@@ -1650,7 +1650,7 @@ static int p4_start(struct fwd_dp *dp)
 			en.action_data = ab;
 			en.key = k0;
 			if (rte_swx_ctl_pipeline_table_entry_add(pr->inst[s].ctl,
-				 "next_hop_table_0", &en) ||
+				 "next_hop_table", &en) ||
 			    rte_swx_ctl_pipeline_commit(pr->inst[s].ctl, 1)) {
 				P4_LOG("slice %u outer-hop MAC program failed", s);
 				return -EIO;
@@ -1750,7 +1750,7 @@ static int p4_sa_add(struct fwd_dp *dp, int add, const struct r2dp_sa *sa,
 			 * The key MUST be byte-identical to the one add installed
 			 * (host dip || host spi, as empirically proven by the live
 			 * inbound probe) or table_entry_delete no-ops and orphans
-			 * the row.  Same convention as outbound_table_0. */
+			 * the row.  Same convention as outbound_table. */
 			memset(&ent, 0, sizeof(ent));
 			memset(key, 0, sizeof(key));
 			memcpy(&key[0], &dip, 4);
@@ -1760,7 +1760,7 @@ static int p4_sa_add(struct fwd_dp *dp, int add, const struct r2dp_sa *sa,
 				unsigned s;
 				for (s = 0; s < pr->n_inst; s++) {
 					rc = rte_swx_ctl_pipeline_table_entry_delete(
-						pr->inst[s].ctl, "inbound_table_0", &ent);
+						pr->inst[s].ctl, "inbound_table", &ent);
 					if (rc) {
 						/* keep the slot live: the dataplane still owns
 						 * the (dip,spi)->SA binding (ctl drops its entry
@@ -2046,7 +2046,7 @@ static int p4_sa_add(struct fwd_dp *dp, int add, const struct r2dp_sa *sa,
 		return 0;
 	}
 
-	/* inbound_table_0 entry: (ipv4.dst_addr, esp.spi)
+	/* inbound_table entry: (ipv4.dst_addr, esp.spi)
 	 * -> ipsec_enable(sl_id).  EMPIRICALLY VERIFIED (live probe,
 	 * 2026-11-08): SWX matches these parse fields as HOST-order uint32
 	 * values, so the control-plane key must be `host dip || host spi`
@@ -2071,7 +2071,7 @@ static int p4_sa_add(struct fwd_dp *dp, int add, const struct r2dp_sa *sa,
 		ent.action_id = (uint64_t)p4_table_action_id(pr->inst[s].p, pr->inst[s].tid_inbt, 0);
 		ent.action_data = data;
 		rc = rte_swx_ctl_pipeline_table_entry_add(pr->inst[s].ctl,
-						  "inbound_table_0", &ent);
+						  "inbound_table", &ent);
 		if (rc) {
 			/* Roll back the crypto SAs and the local slot: a
 			 * second install would otherwise allocate fresh
@@ -2146,7 +2146,7 @@ static struct p4_pol *p4_pol_find(struct p4_priv *pr, const struct r2dp_sp *sp)
 	return NULL;
 }
 
-/* Do two selectors map to the SAME ACL row in outbound_table_0?  The table is
+/* Do two selectors map to the SAME ACL row in outbound_table?  The table is
  * a WILDCARD (ternary) keyed on (protocol, masked src, masked dst) only --
  * ports, scope, and host bits below the prefix are NOT part of the ACL key.
  * Two policies that differ ONLY in port, scope, or host bits inside the
@@ -2203,7 +2203,7 @@ static uint32_t p4_spd_prio(const struct r2dp_sp *sp)
 	return v;
 }
 
-/* Write one OUT policy to outbound_table_0.  PROTECT binds to the newest
+/* Write one OUT policy to outbound_table.  PROTECT binds to the newest
  * matching egress SA (highest gen).  If no egress SA exists YET we still
  * accept the policy (spmd installs SPD before IKE) but program it to
  * DISCARD -- never bypass: an OUT PROTECT with no SA must not forward in
@@ -2213,7 +2213,7 @@ static uint32_t p4_spd_prio(const struct r2dp_sp *sp)
 /* Build the SPD table key image for a policy, used by BOTH bind and del so a
  * deleted row is by construction the one bind installed (a mismatched image
  * makes table_entry_delete silently no-op and orphan the ACL row).
- * outbound_table_0 is a WILDCARD (ternary, SWX ACL) table keyed on the IPv4
+ * outbound_table is a WILDCARD (ternary, SWX ACL) table keyed on the IPv4
  * header fields (protocol, src_addr, dst_addr).  The ACL key image is
  * GAP-AWARE, not packed: table_params_get builds key_mask0 from real header
  * bit-offsets, so relative to the first field (protocol @ IPv4 byte 9):
@@ -2332,12 +2332,12 @@ static int p4_spd_bind(struct p4_priv *pr, struct p4_pol *p)
 		 * delete first unconditionally: a delete+failed-add would
 		 * commit the deletion and leave the selector at the default. */
 		rc = rte_swx_ctl_pipeline_table_entry_add(pr->inst[s].ctl,
-					  "outbound_table_0", &ent);
+					  "outbound_table", &ent);
 		if (rc == -EEXIST) {
 			(void)rte_swx_ctl_pipeline_table_entry_delete(
-				pr->inst[s].ctl, "outbound_table_0", &ent);
+				pr->inst[s].ctl, "outbound_table", &ent);
 			rc = rte_swx_ctl_pipeline_table_entry_add(
-				pr->inst[s].ctl, "outbound_table_0", &ent);
+				pr->inst[s].ctl, "outbound_table", &ent);
 			if (rc) {
 				/* The delete above is already scheduled; a
 				 * later commit would drop this selector to the
@@ -2367,9 +2367,9 @@ static int p4_spd_bind(struct p4_priv *pr, struct p4_pol *p)
 	return 0;
 }
 
-/* Write one IN policy to inbound_spd_table_0 (RFC 4301 fail-closed).
- * inbound_spd_table_0 is the same WILDCARD (ternary) ACL keyed on the same
- * (proto, masked src, masked dst) image as outbound_table_0, but it is
+/* Write one IN policy to inbound_spd_table (RFC 4301 fail-closed).
+ * inbound_spd_table is the same WILDCARD (ternary) ACL keyed on the same
+ * (proto, masked src, masked dst) image as outbound_table, but it is
  * applied on the inbound CLEAR (non-ESP) path: a clear IPv4 frame whose
  * selector matches an inbound PROTECT/DISCARD policy is DROPPED
  * (ipsec_require) rather than forwarded into the protected inner net.
@@ -2412,12 +2412,12 @@ static int p4_inspd_bind(struct p4_priv *pr, struct p4_pol *p)
 		ent.action_id = (uint64_t)p4_table_action_id(
 			pr->inst[s].p, pr->inst[s].tid_inspd, aidx);
 		rc = rte_swx_ctl_pipeline_table_entry_add(pr->inst[s].ctl,
-					       "inbound_spd_table_0", &ent);
+					       "inbound_spd_table", &ent);
 		if (rc == -EEXIST) {
 			(void)rte_swx_ctl_pipeline_table_entry_delete(
-				pr->inst[s].ctl, "inbound_spd_table_0", &ent);
+				pr->inst[s].ctl, "inbound_spd_table", &ent);
 			rc = rte_swx_ctl_pipeline_table_entry_add(
-				pr->inst[s].ctl, "inbound_spd_table_0", &ent);
+				pr->inst[s].ctl, "inbound_spd_table", &ent);
 			if (rc)
 				rte_swx_ctl_pipeline_abort(pr->inst[s].ctl);
 		}
@@ -2512,9 +2512,9 @@ static int p4_sp_del(struct fwd_dp *dp, const struct r2dp_sp *sp)
 	ent.key_priority = p4_spd_prio(&p->sp);
 	{
 		/* Delete from the table the policy's own direction was bound
-		 * to: OUT -> outbound_table_0, IN -> inbound_spd_table_0. */
+		 * to: OUT -> outbound_table, IN -> inbound_spd_table. */
 		const char *tname = (p->sp.dir == R2DP_DIR_OUT) ?
-			"outbound_table_0" : "inbound_spd_table_0";
+			"outbound_table" : "inbound_spd_table";
 		unsigned s;
 		/* Phase 1: schedule the delete on EVERY slice with no commit.
 		 * All-or-nothing across slices: if scheduling fails on slice k,
@@ -2569,8 +2569,8 @@ static int p4_sp_add(struct fwd_dp *dp, struct r2dp_sp *sp)
 
 	/* A control plane that does not ask for a slid assigns one before
 	 * reaching us (ctl).  Both directions are enforced here: OUT policies
-	 * drive outbound_table_0 (encrypt/bypass), IN policies drive
-	 * inbound_spd_table_0 (RFC 4301 fail-closed: a clear frame matching
+	 * drive outbound_table (encrypt/bypass), IN policies drive
+	 * inbound_spd_table (RFC 4301 fail-closed: a clear frame matching
 	 * an inbound PROTECT/DISCARD policy is dropped, not forwarded). */
 	if (sp->dir != R2DP_DIR_OUT && sp->dir != R2DP_DIR_IN)
 		return 0;

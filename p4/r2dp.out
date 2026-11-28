@@ -89,8 +89,8 @@ struct metadata_t {
 	bit<32> local_metadata_bypass
 	bit<32> local_metadata_is_esp
 	bit<32> pna_main_output_metadata_output_port
-	bit<32> MainControlImpl_inbound_table_0_ipv4_dst_addr
-	bit<32> MainControlImpl_inbound_table_0_esp_spi
+	bit<32> MainControlImpl_inbound_table_ipv4_dst_addr
+	bit<32> MainControlImpl_inbound_table_esp_spi
 	bit<8> MainParserT_parser_from_ipsec
 	bit<32> MainParserT_parser_status
 	bit<8> MainParserT_parser_tmp_0
@@ -174,11 +174,6 @@ action spd_discard args none {
 	return
 }
 
-action ipsec_require args none {
-	drop
-	return
-}
-
 action next_hop_set args instanceof next_hop_set_arg_t {
 	validate h.ethernet
 	mov h.ethernet.dst_addr t.dst_addr
@@ -198,10 +193,15 @@ action next_hop_preserve args instanceof next_hop_preserve_arg_t {
 	return
 }
 
-table inbound_table_0 {
+action ipsec_require args none {
+	drop
+	return
+}
+
+table inbound_table {
 	key {
-		m.MainControlImpl_inbound_table_0_ipv4_dst_addr exact
-		m.MainControlImpl_inbound_table_0_esp_spi exact
+		m.MainControlImpl_inbound_table_ipv4_dst_addr exact
+		m.MainControlImpl_inbound_table_esp_spi exact
 	}
 	actions {
 		ipsec_enable
@@ -213,7 +213,7 @@ table inbound_table_0 {
 }
 
 
-table outbound_table_0 {
+table outbound_table {
 	key {
 		h.ipv4.protocol wildcard
 		h.ipv4.src_addr wildcard
@@ -230,7 +230,34 @@ table outbound_table_0 {
 }
 
 
-table inbound_spd_table_0 {
+table routing_table {
+	key {
+		h.ipv4.dst_addr lpm
+	}
+	actions {
+		next_hop_id_set
+		drop_2
+	}
+	default_action next_hop_id_set args next_hop_id 0x0 const
+	size 0x10000
+}
+
+
+table next_hop_table {
+	key {
+		m.local_metadata_next_hop_id exact
+	}
+	actions {
+		next_hop_set
+		next_hop_preserve
+		drop_3
+	}
+	default_action drop_3 args none const
+	size 0x10000
+}
+
+
+table inbound_spd_table {
 	key {
 		h.ipv4.protocol wildcard
 		h.ipv4.src_addr wildcard
@@ -239,36 +266,9 @@ table inbound_spd_table_0 {
 	actions {
 		ipsec_require
 		spd_bypass_1
-		drop_2
-	}
-	default_action spd_bypass_1 args none const
-	size 0x10000
-}
-
-
-table routing_table_0 {
-	key {
-		h.ipv4.dst_addr lpm
-	}
-	actions {
-		next_hop_id_set
-		drop_3
-	}
-	default_action next_hop_id_set args next_hop_id 0x0 const
-	size 0x10000
-}
-
-
-table next_hop_table_0 {
-	key {
-		m.local_metadata_next_hop_id exact
-	}
-	actions {
-		next_hop_set
-		next_hop_preserve
 		drop_4
 	}
-	default_action drop_4 args none const
+	default_action spd_bypass_1 args none const
 	size 0x10000
 }
 
@@ -317,30 +317,30 @@ apply {
 	LABEL_TRUE_2 :	mov m.MainControlT_tmp 0x1
 	LABEL_END_2 :	jmpneq LABEL_FALSE_1 m.MainControlT_tmp 0x1
 	jmpneq LABEL_FALSE_2 m.MainControlT_status 0x0
-	table routing_table_0
-	table next_hop_table_0
+	table routing_table
+	table next_hop_table
 	jmp LABEL_END_1
 	LABEL_FALSE_2 :	drop
 	jmp LABEL_END_1
 	LABEL_FALSE_1 :	jmpnv LABEL_FALSE_3 h.ipv4
 	jmpnv LABEL_FALSE_3 h.esp
-	mov m.MainControlImpl_inbound_table_0_ipv4_dst_addr h.ipv4.dst_addr
-	mov m.MainControlImpl_inbound_table_0_esp_spi h.esp.spi
-	table inbound_table_0
+	mov m.MainControlImpl_inbound_table_ipv4_dst_addr h.ipv4.dst_addr
+	mov m.MainControlImpl_inbound_table_esp_spi h.esp.spi
+	table inbound_table
 	jmpneq LABEL_END_1 m.local_metadata_bypass 0x1
-	table routing_table_0
-	table next_hop_table_0
+	table routing_table
+	table next_hop_table
 	jmp LABEL_END_1
 	jmp LABEL_END_1
 	LABEL_FALSE_3 :	jmpnv LABEL_FALSE_5 h.ipv4
-	table inbound_spd_table_0
+	table inbound_spd_table
 	jmpneq LABEL_END_1 m.local_metadata_bypass 0x1
-	table routing_table_0
-	table next_hop_table_0
+	table routing_table
+	table next_hop_table
 	jmp LABEL_END_1
 	jmp LABEL_END_1
 	LABEL_FALSE_5 :	mov m.local_metadata_next_hop_id 0x2
-	table next_hop_table_0
+	table next_hop_table
 	jmp LABEL_END_1
 	LABEL_FALSE_0 :	mov m.MainControlT_status_0 0x0
 	regrd m.ipsec_port_inbound_1 ipsec_port_in_inbound 0x0
@@ -352,20 +352,20 @@ apply {
 	LABEL_TRUE_9 :	mov m.MainControlT_tmp_0 0x1
 	LABEL_END_9 :	jmpneq LABEL_FALSE_7 m.MainControlT_tmp_0 0x1
 	jmpneq LABEL_FALSE_8 m.MainControlT_status_0 0x0
-	table routing_table_0
-	table next_hop_table_0
+	table routing_table
+	table next_hop_table
 	jmp LABEL_END_1
 	LABEL_FALSE_8 :	drop
 	jmp LABEL_END_1
 	LABEL_FALSE_7 :	jmpnv LABEL_FALSE_9 h.ipv4
-	table outbound_table_0
+	table outbound_table
 	jmpneq LABEL_END_1 m.local_metadata_bypass 0x1
-	table routing_table_0
-	table next_hop_table_0
+	table routing_table
+	table next_hop_table
 	jmp LABEL_END_1
 	jmp LABEL_END_1
 	LABEL_FALSE_9 :	mov m.local_metadata_next_hop_id 0x3
-	table next_hop_table_0
+	table next_hop_table
 	LABEL_END_1 :	jmpnv LABEL_END_14 h.ipsec_hdr
 	jmpneq LABEL_FALSE_12 m.pna_main_input_metadata_direction 0x0
 	regrd m.pna_main_output_metadata_output_port ipsec_port_out_inbound 0x0

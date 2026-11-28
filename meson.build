@@ -66,3 +66,10 @@ pkg.generate(libr2dp,
   description: 'r2dp control protocol library (external dataplane for racoon2)',
   version: meson.project_version(),
   libraries: libr2dp)
+
+# `ninja p4-spec` / `ninja p4-spec-check`: regenerate or verify p4/r2dp.out
+# from p4/r2dp.p4 with the pinned p4c-dpdk (contrib/p4c/build-p4c.sh;
+# set P4C_PREFIX to where it is installed).
+run_target('p4-spec', command: [find_program('contrib/p4c/regen-spec.sh')])
+run_target('p4-spec-check',
+  command: [find_program('contrib/p4c/regen-spec.sh'), '--check'])

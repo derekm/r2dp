@@ -7,3 +7,5 @@ subprojects/
 *.swp
 .DS_Store
 .ci_all.log
+p4c-dpdk/
+p4c-dpdk.src/
