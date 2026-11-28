@@ -85,11 +85,16 @@ resides on the `p4-backend` branch and is not on `origin/main`.
   demux, bad-ICV drop at the extern, and the SPD prefix/ANY limit above.
 
 **Measured throughput** (`bench/p4_bench.sh`, i5-6500T 4-core,
-`crypto_openssl0`, 64B): ~132K pps through the shared net_tap — the tap I/O
-crossing is the wall, not the data plane.  A tap-free P4 measurement
+`crypto_openssl0`, 64B): ~132K pps through the shared net_tap.  Which stage
+limits that run is not established: `p4/PLAN.md` §8 attributes it to the
+single-threaded SWX run (about half the injected frames dropped at the
+rings), and the tap-free figure below shows the pipeline itself is faster
+than the tap run.  A tap-free P4 measurement
 (`R2DP_P4_BENCH=1`; the worker injects plaintext directly into the pipeline
 rings, no ethdev) shows the real SWX+crypto cost: **~1.00 Mpps / ~2484
-cyc/pkt** at 64B on `.165` — about 8× the tap figure.  P4 runs one SWX
+cyc/pkt** at 64B on `.165` — about 8× the tap figure.  Tap-free numbers are
+**not end-to-end**: no ethdev, no tap, no external sink checks the restored
+plaintext; they measure SWX + crypto cost only.  P4 runs one SWX
 pipeline instance on the box; a multicore P4 layout (multiple pipeline
 instances straddling traffic by RSS/hash) is the path to scaling aggregate
 throughput.
@@ -119,8 +124,11 @@ raised with `dp_max_wk` (= `-DDP_MAX_WK=`).
 | .179 openssl | 4.34 Mpps | 15.93 Mpps | 736 → 2239 |
 | .179 aesni_mb | 8.04 Mpps | 28.47 Mpps | 397 → 1243 |
 
-Aggregate throughput scales roughly linearly to 11 workers (`nw+1` lcores);
-per-worker `enc cyc/pkt` rises with contention, so the efficiency panel in
+Aggregate throughput is **not** linear to 11 workers (`nw+1` lcores): W=1 →
+W=11 is 4.34 → 15.93 Mpps (3.67×, ~33% per-worker efficiency) with openssl
+and 8.04 → 28.47 Mpps (3.54×, ~32%) with aesni_mb on `.179`.  These are
+tap-free `fwd_bench` figures from one lab host, not end-to-end rates, and
+were not re-measured here.  Per-worker `enc cyc/pkt` rises with contention, so the efficiency panel in
 `curves.png` plots the bench's own column, not an aggregate reciprocal.
 `r2dp-fwd` (unlike `fwd_bench`) refuses to start a dataplane that cannot
 serve `-n`: if the cryptodev has fewer queue pairs than requested it prints
@@ -130,13 +138,16 @@ SA_ADD/SP_ADD succeed, a control-only or under-provisioned forwarder will
 accept policy but not move ESP, so `-n` must match the device.
 
 **Known open points (current state):**
-- `sa_set_hard_bytes` / `sa_set_hard_time` are unset (NULL) on the P4 backend,
-  so byte/time hard-lifetime enforcement is control-side (ctl) only, not
-  in-datapath as on DPDK.
-- Two OUT policies that would share one ACL row — same `(proto, masked src,
-  masked dst)`, differing only by port, scope, or host-bits — are rejected
-  (`-E2BIG`) because the table cannot name them separately.  Port-scoped SPD
-  (e.g. UDP/500 vs UDP/4500 on one prefix) is therefore not expressible.
+- Hard lifetimes: the P4 backend refuses finite byte lifetimes at SA_ADD and
+  refuses turning one on by UPDATE (it has no datapath byte counter gate).
+  Hard **time** lifetimes are enforced by the control thread (`fwd/ctl.c`
+  `check_lifetimes`): it withdraws the SA from every slice, then sends the
+  hard EXPIRE; there is no in-datapath time gate as on DPDK.
+- Port-qualified selectors are refused rather than widened, and two OUT
+  policies that would share one ACL row — same `(proto, masked src, masked
+  dst)`, differing only by port, scope, or host-bits — are rejected
+  (`-E2BIG`).  Port-scoped SPD (e.g. UDP/500 vs UDP/4500 on one prefix) is
+  therefore not expressible on P4.
 - The lab runs on root `net_tap` (memif does not materialize on `.165`);
   `bench/p4_bench.sh` drives both engines through that shared I/O path, and
   `R2DP_P4_BENCH=1` measures the P4 data plane tap-free.

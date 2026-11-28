@@ -337,7 +337,9 @@ and the delegated `deleg_8f37ef0b` review):
   materializes in the DPDK harness), same SA/SP, same raw-AF_PACKET inner-tap
   injector.
 - **Benchmark (i5-6500T 4-core, tap, crypto_openssl0, 64B UDP PROTECT):**
-  P4 ≈ **132K pps** (single pthread worker; the dataplane is the bottleneck —
+  P4 ≈ **132K pps** (single pthread worker; this addendum attributes the limit
+  to the dataplane, while README once blamed the tap — the attribution was not
+  isolated by a measurement, see README "Measured throughput" —
   the 400K-frame injector outruns it and ~half drop at the rings);
   DPDK ≈ **252K pps** (2 lcores; the injector/tap was the bottleneck, it
   accepts everything). **DPDK ≈ 1.9× faster** on this box. The P4 gap is the
