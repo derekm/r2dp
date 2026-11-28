@@ -73,7 +73,10 @@ c sa-add dir=in spi=0x3006 src=203.0.113.1 dst=192.0.2.1 enc=aes-gcm-16 key=$K w
 	&& ok "replacement inbound SA installed" || bad "replacement inbound SA refused"
 [ "$(cnt)" = "$n1" ] && ok "delete + re-add keeps the SA count ($n1)" || bad "SA count $(cnt) after delete + re-add (want $n1)"
 kill -0 $pid 2>/dev/null && ok "forwarder alive after refusals (n0=$n0)" || bad "forwarder died"
-kill -TERM $pid 2>/dev/null
+# signal the forwarder itself, not the timeout(1) wrapper: some
+# timeout(1)s exit 143 when they are the one signalled
+fp=$(pgrep -P $pid 2>/dev/null | head -n 1); [ -n "$fp" ] || fp=$pid
+kill -TERM $fp 2>/dev/null
 for i in $(seq 1 20); do kill -0 $pid 2>/dev/null || break; sleep 0.5; done
 if kill -0 $pid 2>/dev/null; then bad "forwarder ignored SIGTERM"; kill -9 $pid
 else wait $pid; r=$?; [ $r = 0 ] && ok "clean shutdown on SIGTERM" || bad "shutdown rc=$r"; fi
