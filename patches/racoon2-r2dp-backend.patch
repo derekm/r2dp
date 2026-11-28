@@ -69,6 +69,32 @@ index fa05ddc..1ce34c9 100644
 +check_PROGRAMS += qcdtest
 +qcdtest_SOURCES = qcdtest.c
 +qcdtest_LDADD = $(addtest_ikedsrc) $(LDADD)
+diff --git a/iked/addketest.c b/iked/addketest.c
+index 7ac9d3a..39b9e84 100644
+--- a/iked/addketest.c
++++ b/iked/addketest.c
+@@ -185,9 +185,18 @@ ikev2_payloads_init(struct ikev2_payloads *p)
+ 
+ void
+ ikev2_payloads_push(struct ikev2_payloads *p, int type, rc_vchar_t *v,
+-		    int critical)
+-{
+-	(void)p; (void)type; (void)v; (void)critical;
++	    int critical)
++{
++	/* Production ikev2_payloads_push stores v and ikev2_payloads_destroy
++	 * frees it when the need_free/critical flag is TRUE.  This unit-test
++	 * stub discards the payload instead, so it must free v in that case
++	 * to match -- otherwise a fixture that pushes a freshly rc_vnew()'d
++	 * buffer with need_free=TRUE (addketest fk_ar_notify) leaks: the
++	 * Fedora 44 ASan lane caught 85 B / 10 allocs.  Payloads pushed with
++	 * need_free=FALSE stay owned by the caller and are untouched here. */
++	(void)p; (void)type;
++	if (critical && v)
++		rc_vfree(v);
+ }
+ 
+ void
 diff --git a/iked/config.h.in b/iked/config.h.in
 index 1b746af..ceb683a 100644
 --- a/iked/config.h.in
@@ -1031,6 +1057,18 @@ index 27029c3..3e82ec0 100644
  }
  
  static int
+diff --git a/iked/splitcfgtest.c b/iked/splitcfgtest.c
+index 3af6d32..1b21412 100644
+--- a/iked/splitcfgtest.c
++++ b/iked/splitcfgtest.c
+@@ -2663,6 +2663,7 @@ rcs_free_addrlist(sel4.dst);
+ 
+ 		/* requested, not configured */
+ 		ikm.cfg_nbns = NULL;
++		rcs_free_addrlist(l6);	/* and l4, chained after it */
+ 		ikev2_child_param_init(&p);
+ 		p.cfg_ip4_nbns = 1;
+ 		CK(ikev2_create_config_reply(&isa, &c, &p) == 0,
 diff --git a/lib/Makefile.am b/lib/Makefile.am
 index 147b892..dd29408 100644
 --- a/lib/Makefile.am
