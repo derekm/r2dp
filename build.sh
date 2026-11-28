@@ -156,7 +156,7 @@ cmd_e2e() { # clean clone -> patch -> build racoon2 -> two-peer IKEv2 over veth 
   fi
   info "IKEv2 end-to-end (needs root + iproute2)"
   if [ -x "$ROOT/ike_e2e.sh" ]; then
-    run "$ROOT/ike_e2e.sh" "$W/r2inst" "$W/prefix/bin/r2dp-mockfwd"
+    run "$ROOT/ike_e2e.sh" "$W/r2inst" "$W/mbuild/r2dp-mockfwd"
   else
     die "ike_e2e.sh not found in the tree -- e2e can't run the interop gate"
   fi
